@@ -435,7 +435,8 @@ func (w *WAL) RemoveSegmentsUpTo(id uint64) error {
 	return firstErr
 }
 
-// Replay reads every segment in order after a restart or crash.
+// Replay reads every segment in order after a restart or crash. A partial
+// append is removed before another record can be written after it.
 func (w *WAL) Replay() ([]WALRecord, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -454,7 +455,7 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 	var records []WALRecord
 	for i, id := range ids {
 		// Only the final segment can hold a torn tail from a crash mid-append.
-		segmentRecords, err := replaySegment(w.segmentPath(id), i == len(ids)-1)
+		segmentRecords, err := w.replaySegment(id, i == len(ids)-1)
 		if err != nil {
 			return nil, fmt.Errorf("replay wal segment %d: %w", id, err)
 		}
@@ -463,8 +464,8 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 	return records, nil
 }
 
-func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
-	file, err := os.Open(path)
+func (w *WAL) replaySegment(id uint64, tolerateTornTail bool) ([]WALRecord, error) {
+	file, err := os.Open(w.segmentPath(id))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -474,6 +475,7 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 	defer file.Close()
 
 	reader := bufio.NewReader(file)
+	var offset uint64
 	var records []WALRecord
 	for {
 		header := make([]byte, recordHeaderSize)
@@ -484,7 +486,7 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 			// A short header is a partial append; anything else is a real
 			// read failure.
 			if tolerateTornTail && errors.Is(err, io.ErrUnexpectedEOF) {
-				break
+				return records, w.trimTail(id, offset)
 			}
 			return nil, err
 		}
@@ -501,7 +503,7 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 		payload := make([]byte, size)
 		if _, err := io.ReadFull(reader, payload); err != nil {
 			if tolerateTornTail && (err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF)) {
-				break
+				return records, w.trimTail(id, offset)
 			}
 			return nil, err
 		}
@@ -514,10 +516,23 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 		if err != nil {
 			return nil, err
 		}
+		offset += recordHeaderSize + uint64(size)
 		record.Metadata.Version = version
 		records = append(records, record)
 	}
 	return records, nil
+}
+
+// A no-op recovery may leave the active segment open for the next append.
+func (w *WAL) trimTail(id, offset uint64) error {
+	if w.file == nil || id != w.segmentID {
+		return nil
+	}
+	if err := w.file.Truncate(int64(offset)); err != nil {
+		return err
+	}
+	w.size = offset
+	return w.file.Sync()
 }
 
 // Reset discards every segment and restarts the log from segment 1.
