@@ -172,27 +172,11 @@ func TestCloseFlushesRemainingBufferedSpans(t *testing.T) {
 	}
 }
 
-// crashClose closes the WAL and Pebble index directly, bypassing wt.Close()
-// (which would flush any buffered spans and hide exactly the gap these tests
-// exist to catch). This is what a real crash looks like from recover()'s
-// perspective: the WAL is durable up to its last fsynced append, but nothing
-// buffered only in segmentWriter's memory survives.
-//
-// The segment cache is closed too: a real crash closes every file handle via
-// the OS, so the abandoned instance must not leave handles open that would
-// block the recovering instance's compaction unlink on Windows.
+// Stop background workers and release all handles without flushing the tail.
 func crashClose(t *testing.T, wt *WispTrace) {
 	t.Helper()
-	if err := wt.wal.Close(); err != nil {
-		t.Fatalf("wal.Close() error = %v", err)
-	}
-	if err := wt.index.Close(); err != nil {
-		t.Fatalf("index.Close() error = %v", err)
-	}
-	if wt.segCache != nil {
-		if err := wt.segCache.Close(); err != nil {
-			t.Fatalf("segCache.Close() error = %v", err)
-		}
+	if err := wt.CloseWithoutFlush(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -774,7 +758,8 @@ func TestFlushedBatchDoesNotReclaimStillUnflushedAckedRecord(t *testing.T) {
 
 	// The acknowledged-but-not-yet-enqueued span.
 	pending := testSpan("t1", "s-pending", 110)
-	segID, err := wt.appendTracked(pending)
+	pos, err := wt.appendTracked(pending)
+	segID := pos.Segment
 	if err != nil {
 		t.Fatalf("appendTracked() error = %v", err)
 	}

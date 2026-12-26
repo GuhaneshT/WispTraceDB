@@ -52,10 +52,7 @@ Everything else is detail.
   segments/
     segment_000001.seg                             immutable data segments
     segment_000002.seg
-    rollup_1m.rdb                                 rollup snapshots
-    rollup_5m.rdb
-    rollup_1h.rdb
-    rollup_1d.rdb
+    rollup_live_v2/                               keyed rollup snapshot (Pebble)
   checkpoint.dat                                   8 bytes: uint64 LE
   manifest.dat                                     N × 8 bytes: uint64 LE each
 ```
@@ -161,11 +158,8 @@ Nothing else is synchronous. Everything downstream is derived state.
 `ingestLoop` then calls `processSpan` for each span. `processSpan`
 (`internal/engine/engine.go:618`) does two things, in this order:
 
-1. **Feeds the rollups** — `w.rollups.Add(ts, model, ScaleCost(cost), tokensIn,
-   tokensOut, latency)` — **only when the span is not a tombstone.** This is the
-   partial fix for §15 finding 2. A tombstone is skipped here so a span deleted
-   before it is counted never enters an aggregate; a span counted and deleted
-   *later* still keeps its contribution (the residual gap).
+1. **Updates the rollups.** Each key contributes once. A new value replaces its previous
+   metrics in all four windows. A tombstone removes them. See §9 for crash recovery.
 2. **Appends to the session buffer** — an in-memory per-trace `[]pendingSpan` with
    a `lastSeen` timestamp per trace. Each pending span also carries the WAL segment
    id that holds its record (used by WAL reclamation). If the total buffered span
@@ -233,7 +227,7 @@ Under `flushMu`:
 7. **`w.manifest.AddSegment(id)`** — write to `manifest.dat` via tmp + fsync +
    rename.
 8. **`w.checkpoint.Save(id)`** — same tmp+fsync+rename discipline.
-9. **`w.flushRollups()`** — evict expired buckets and snapshot all four windows.
+9. **`w.flushRollups()`** — evict expired buckets and commit changed contributions with the WAL position.
 10. **`w.releaseWALPending(spans)`** — now, and only now, this batch's WAL records
     are redundant. See below.
 11. `nextSegmentID++`.
@@ -450,13 +444,23 @@ money is counted in an integer subunit rather than a float.
 
 ### Snapshot format
 
-`rollup_<window>.rdb`, in the segment directory. 38-byte header with magic, version,
-**window size**, record count, and min/max window start. The reader validates all of
-them — including the window size, which prevents loading a `1m` snapshot into a `5m`
-store.
+The engine keeps one contribution per live span key and a count per latency in
+each bucket. Replacing or deleting the last occurrence of an extremum recomputes
+it from the remaining latencies. Empty buckets disappear.
 
-Snapshots are **full rewrites**, not deltas: `flushRollups` re-serialises every
-bucket each time.
+The snapshot is a separate Pebble store in `segments/rollup_live_v2/`. One synced
+batch persists changed contributions and the last processed WAL segment and byte
+offset. It stores no span payloads. Enqueue order matches WAL order, so the offset
+marks a complete prefix. Startup rebuilds the four windows from these contributions
+and applies only later WAL records to the rollups. Raw span recovery checks the index
+independently. A snapshot can include a span still waiting for its segment flush,
+and an index commit can precede its snapshot.
+
+Older `rollup_<window>.rdb` files lack per-span identities. The first open seeds
+the new store from live indexed spans and the WAL. The engine leaves the older files
+untouched and stops updating them. Include the new directory in backups.
+Do not alternate between old and new writers on the same database. The older engine
+cannot maintain the keyed snapshot.
 
 ### The unaligned-window gap
 
@@ -858,24 +862,11 @@ tombstone that *is* indexed as acceptable (warning-only).
 exactly the behaviour it should have rejected. Both sites now assert `found == false`, and
 the crash test additionally asserts `GetTrace` finds nothing.
 
-### Finding 2 — deleted spans are still counted in rollups — **PARTIALLY FIXED**
+### Finding 2 — deleted spans still counted in rollups — **FIXED**
 
-**Severity: high, same root cause.**
-
-`processSpan` called `w.rollups.Add(...)` unconditionally, before anything looked at
-`Deleted`. And `Store.Add` (`internal/rollup/rollup.go:35`) is purely additive — `Count++`,
-`SumCost += cost`. There is no decrement path anywhere in the rollup package.
-
-> **Resolution, partial.** `processSpan` now skips `rollups.Add` for tombstones, so a span
-> tombstoned before it is counted never enters any aggregate.
->
-> **Still open:** a span counted and deleted *later* keeps its contribution. Exact reversal
-> of `Count`/`SumCost`/`SumTokens` is mechanically possible — the rollup key
-> `(WindowStart, Model)` is derivable from the tombstone record — but
-> `MinLatencyMs`/`MaxLatencyMs` cannot be un-minimised without the full per-bucket latency
-> distribution, which the store does not keep. Exact reversal needs either a non-invertible
-> aggregate or per-span latency retained. This is a design decision, not a typo, and is
-> tracked rather than approximated.
+The original additive store could skip a tombstone but could not undo an earlier
+contribution. The keyed rollups described in §9 remove the stored metrics on delete,
+including the latency minimum and maximum.
 
 **Original analysis, for the record.**
 
@@ -1102,8 +1093,9 @@ internal/segment/manifest.go     live segment set; tmp+fsync+rename swap
 internal/compactor/compactor.go  merge, expiry, staleness check, index/file co-deletion
 internal/rollup/rollup.go        bucket store, in-memory, locked
 internal/rollup/manager.go       four windows, fixed-point cost scaling
-internal/rollup/writer.go        snapshot writer (rollup_<window>.rdb)
-internal/rollup/reader.go        snapshot reader with magic/version/window-size validation
+internal/rollup/live.go          keyed snapshot, WAL position and replace/delete
+internal/rollup/writer.go        legacy snapshot writer (rollup_<window>.rdb)
+internal/rollup/reader.go        legacy snapshot reader with magic/version/window-size validation
 internal/engine/engine.go              engine wiring: ingest, sessions, flush, compaction, query API
 internal/engine/checkpoint.go       durable segment watermark
 internal/engine/consistency.go      index ↔ segment ↔ manifest cross-checks

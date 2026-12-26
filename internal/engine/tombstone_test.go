@@ -265,9 +265,7 @@ func TestSessionTombstoneSupersedesFlushedLiveRecord(t *testing.T) {
 	}
 }
 
-// A deleted span must not inflate cost, token, or latency aggregates. The rollup
-// stores are additive with no decrement path, so a tombstone that reaches Add
-// is counted for the lifetime of the window.
+// Deletion removes the live span's entire contribution.
 func TestTombstonedSpanNotCountedInRollups(t *testing.T) {
 	wt, err := CreateWispTraceWithConfig(testConfig(t))
 	if err != nil {
@@ -300,8 +298,8 @@ func TestTombstonedSpanNotCountedInRollups(t *testing.T) {
 		t.Fatalf("Flush() error = %v", err)
 	}
 
-	if got := rollupSpanCount(t, wt); got != 1 {
-		t.Fatalf("rollup count after tombstone = %d, want 1 — the deleted span was counted", got)
+	if got := rollupSpanCount(t, wt); got != 0 {
+		t.Fatalf("rollup count after tombstone = %d, want 0", got)
 	}
 }
 

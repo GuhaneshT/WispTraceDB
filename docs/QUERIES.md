@@ -112,8 +112,8 @@ The rules are deliberate:
   `[From, To)`. A bucket that starts before `From` is omitted even if part of it is in range; one
   that starts inside the range is returned whole. Truncate the range to the window size to get
   complete buckets.
-- **Counted at ingest.** Deleting a span does not remove its contribution, and ingesting the same
-  span ID twice counts it twice. The span-reading queries have neither issue.
+- **Last write wins per (trace ID, span ID).** A retry counts once. An update replaces the
+  earlier contribution even if its model, timestamp or latency changed.
 - **Cost is kept to a millionth of a dollar per span.** Smaller costs round to zero.
 - **Latency is whole milliseconds** (average, minimum, maximum).
 - **Old buckets are dropped** with the retention window.
@@ -139,8 +139,7 @@ db.DeleteSpan(ctx, traceID, spanID) // idempotent; no-op if absent
 db.DeleteTrace(ctx, traceID)
 ```
 
-Deleted spans disappear from every read path. A span already counted in a rollup bucket keeps its
-contribution until the bucket expires.
+Deletion removes a span from reads and aggregates. Reinserting the same key contributes once.
 
 ## Errors
 

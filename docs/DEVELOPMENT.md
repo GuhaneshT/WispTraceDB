@@ -30,7 +30,7 @@ and is not importable from other modules.
 - **Columnar segments not implemented** — segments are row-oriented; per-column encoding was deferred.
 - **`QueryWithCursor` is not a stable snapshot** — it re-runs the full `RangeQuery` per page and uses a numeric-offset cursor; concurrent flush/compaction can skip or duplicate spans across pages.
 - **`CheckConsistency` cannot automatically detect a lost index write** — deleted-after-write spans are structurally indistinguishable from a lost index entry, so that check is a warning, not an error.
-- **A span counted in a rollup then deleted later keeps its contribution** until the window expires.
+- **Rollup memory** scales with the retained live keys and distinct latencies in each bucket.
 
 ### 📈 Performance
 
@@ -117,7 +117,6 @@ docs/                      — Architecture, design, technical guides, benchmark
 - Root-attributed rollups — "total cost of workflows started by Agent X" (designed, not built)
 - Columnar-scan aggregation fallback for unaligned windows
 - Columnar segment encoding — higher compression and faster scans
-- Rollup dedupe on retried spans (probe the index before counting)
 - `Top*` / `Distinct*` wrappers on the public `DB` (engine methods exist)
 - OTLP/protobuf and gRPC ingestion; an optional ready-made `http.Handler` for `IngestOTLP`
 - Read-your-writes without serialising writers (per-span completion signal)
