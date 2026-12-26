@@ -471,7 +471,7 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 	var records []WALRecord
 	for i, id := range ids {
 		// Only the final segment can hold a torn tail from a crash mid-append.
-		segmentRecords, err := replaySegment(w.segmentPath(id), id, i == len(ids)-1)
+		segmentRecords, err := w.replaySegment(id, i == len(ids)-1)
 		if err != nil {
 			return nil, fmt.Errorf("replay wal segment %d: %w", id, err)
 		}
@@ -480,8 +480,8 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 	return records, nil
 }
 
-func replaySegment(path string, id uint64, tolerateTornTail bool) ([]WALRecord, error) {
-	file, err := os.Open(path)
+func (w *WAL) replaySegment(id uint64, tolerateTornTail bool) ([]WALRecord, error) {
+	file, err := os.Open(w.segmentPath(id))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -533,8 +533,8 @@ func replaySegment(path string, id uint64, tolerateTornTail bool) ([]WALRecord, 
 			return nil, err
 		}
 		offset += recordHeaderSize + uint64(size)
-		record.Position = Position{Segment: id, EndOffset: offset}
 		record.Metadata.Version = version
+		record.Position = Position{Segment: id, EndOffset: offset}
 		records = append(records, record)
 	}
 	return records, nil

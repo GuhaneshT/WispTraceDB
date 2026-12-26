@@ -3,6 +3,7 @@ package engine
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,5 +183,30 @@ func TestRollupRecoveryWithIndexAhead(t *testing.T) {
 				t.Fatalf("b after recovery: %+v, found=%v err=%v", got, found, err)
 			}
 		})
+	}
+}
+
+func TestRollupRejectsSnapshotAheadOfWAL(t *testing.T) {
+	for _, count := range []int64{1, 2} {
+		cfg := testConfig(t)
+		wt := openRollupDB(t, cfg)
+		for i := range count {
+			insertAndFlush(t, wt, testSpan("trace", "span", 10+i))
+		}
+		if err := wt.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Omitting the empty active segment resets the WAL offset (one
+		// flush) or segment number (two). New writes would look replayed.
+		cfg.WALPath = filepath.Join(t.TempDir(), "wal.log")
+		reopened, err := CreateWispTraceWithConfig(cfg)
+		if err == nil {
+			reopened.Close()
+			t.Fatalf("accepted a WAL behind the snapshot after %d flushes", count)
+		}
+		if !strings.Contains(err.Error(), "ahead of WAL tail") {
+			t.Fatal(err)
+		}
 	}
 }

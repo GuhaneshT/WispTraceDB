@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/GuhaneshT/WispTraceDB/internal/wal"
@@ -39,7 +40,7 @@ func newLiveSnapshot() liveSnapshot {
 // OpenSnapshot restores a single consistent set for all four windows. The
 // empty key is reserved for the WAL position, even in an empty snapshot.
 // Span keys always include the composite key separator.
-func (m *RollupManager) OpenSnapshot(dir string) (bool, error) {
+func (m *RollupManager) OpenSnapshot(dir string, tail wal.Position) (bool, error) {
 	db, err := pebble.Open(filepath.Join(dir, "rollup_live_v2"), &pebble.Options{})
 	if err != nil {
 		return false, err
@@ -57,6 +58,9 @@ func (m *RollupManager) OpenSnapshot(dir string) (bool, error) {
 		return false, fmt.Errorf("invalid rollup WAL position")
 	}
 	m.position = wal.Position{Segment: binary.LittleEndian.Uint64(it.Value()), EndOffset: binary.LittleEndian.Uint64(it.Value()[8:])}
+	if m.position.After(tail) {
+		return false, fmt.Errorf("rollup position %+v is ahead of WAL tail %+v", m.position, tail)
+	}
 	for it.Next() {
 		s, err := wal.DecodeSpanPayload(it.Value())
 		if err != nil {
@@ -68,6 +72,8 @@ func (m *RollupManager) OpenSnapshot(dir string) (bool, error) {
 }
 
 func (m *RollupManager) add(key string, v contribution) {
+	// Model may be a short slice of a much larger input line.
+	v.Model = strings.Clone(v.Model)
 	m.live[key] = v
 	m.Add(v.Timestamp, v.Model, ScaleCost(v.Cost), int64(v.TokensIn), int64(v.TokensOut), v.LatencyMs)
 }
@@ -104,6 +110,10 @@ func (m *RollupManager) Apply(key string, s wal.SpanPayload, pos wal.Position) {
 func (m *RollupManager) Evict(cutoff int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Concurrent snapshot calls can acquire the lock out of timestamp order.
+	if cutoff <= m.cutoff {
+		return
+	}
 	m.cutoff = cutoff
 	if len(m.Minute.Evict(cutoff)) > 0 {
 		// The minute bucket expires last. Drop its contributions as well.

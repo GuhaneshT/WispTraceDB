@@ -335,7 +335,11 @@ func computeNextSegmentID(segDir string, manifest *segment.Manifest, lastConfirm
 }
 
 func (w *WispTrace) restoreRollups(records []wal.WALRecord) error {
-	loaded, err := w.rollups.OpenSnapshot(w.config.SegmentDir)
+	tail := wal.Position{Segment: w.wal.CurrentSegment()}
+	if n := len(records); n > 0 && records[n-1].Position.Segment == tail.Segment {
+		tail = records[n-1].Position
+	}
+	loaded, err := w.rollups.OpenSnapshot(w.config.SegmentDir, tail)
 	if err != nil {
 		return err
 	}

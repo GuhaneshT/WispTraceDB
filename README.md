@@ -245,8 +245,10 @@ the WAL tail, skips records already indexed, flushes the rest, and reconciles th
 - Most aggregates scan the range you ask for. There is no time index or secondary index.
 - Paging is positional; concurrent inserts, deletes, or expiry can shift later pages.
 - Rollups keep one set of metrics per retained span plus latency counts per bucket. On the first
-  open of an older database, the engine reads live indexed spans to rebuild the rollups. Keep the new
-  `segments/rollup_live_v2/` directory with your data and avoid switching back to an older writer.
+  open of an older database, the engine reads live indexed spans to rebuild the rollups. Keep
+  `segments/rollup_live_v2/` and all numbered WAL files together in backups, including the empty
+  active WAL. Opening a snapshot ahead of the available WAL fails to prevent missed writes.
+  Avoid switching back to an older writer.
 - Retention is segment-granular, so some old spans can outlive the cutoff.
 - Durations are stored in whole milliseconds; timestamps must be between the years 2000 and 2100.
 - One process per directory. There is no replication or clustering.

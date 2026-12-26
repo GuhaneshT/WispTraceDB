@@ -210,7 +210,7 @@ func TestWriterEmptyFlushErrors(t *testing.T) {
 func TestLiveSnapshotPositionAndRetention(t *testing.T) {
 	dir := t.TempDir()
 	m := NewRollupManager()
-	if loaded, err := m.OpenSnapshot(dir); err != nil || loaded {
+	if loaded, err := m.OpenSnapshot(dir, wal.Position{}); err != nil || loaded {
 		t.Fatalf("open empty snapshot: loaded=%v err=%v", loaded, err)
 	}
 	a := wal.SpanPayload{Timestamp: 65e9, Model: "m", LatencyMs: 5}
@@ -224,11 +224,12 @@ func TestLiveSnapshotPositionAndRetention(t *testing.T) {
 	}
 
 	m = NewRollupManager()
-	if loaded, err := m.OpenSnapshot(dir); err != nil || !loaded {
+	if loaded, err := m.OpenSnapshot(dir, wal.Position{Segment: 1, EndOffset: 10}); err != nil || !loaded {
 		t.Fatalf("reopen: loaded=%v err=%v", loaded, err)
 	}
 	defer m.Close()
 	m.Evict(45e9)
+	m.Evict(0) // An earlier snapshot can acquire the lock second.
 	m.Apply("a", wal.SpanPayload{Deleted: true}, wal.Position{Segment: 1, EndOffset: 10})
 	if len(m.Minute.GetAllBuckets()) != 1 {
 		t.Fatal("replayed a record covered by the watermark")
