@@ -49,9 +49,8 @@ same `(trace ID, span ID)` twice replaces the first; the last write wins.
   later pages by one. A client can see a span twice or miss one. Use a bounded range and fetch pages
   promptly.
 - **`Aggregates` is model-only by design.** There are no per-team, per-agent, or per-tool buckets.
-- **`Aggregates` can over-count.** Buckets are counted at ingest: deleting a span keeps its
-  contribution until the bucket expires, and ingesting the same span ID twice counts it twice. The
-  span-reading queries are unaffected.
+- **Rollup memory grows with the retained live spans.** Replacing or deleting a span needs its
+  previous metrics. Each bucket also tracks how many spans share each latency.
 - **`Aggregates` buckets are whole and epoch-aligned.** A bucket is returned when its start is in
   `[From, To)`; a partially covered bucket is either returned whole or omitted, never truncated.
 - **Cost precision is one millionth of a dollar per span** in rollups; smaller costs round to zero.

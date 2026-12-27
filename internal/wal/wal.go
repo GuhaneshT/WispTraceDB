@@ -40,7 +40,18 @@ type SpanPayload struct {
 	Deleted      bool    // Whether this span has been marked deleted
 }
 
+// Position is the end of a complete, synced record. It is derived from the
+// segment and byte count, so the on-disk WAL format is unchanged.
+type Position struct {
+	Segment, EndOffset uint64
+}
+
+func (p Position) After(other Position) bool {
+	return p.Segment > other.Segment || (p.Segment == other.Segment && p.EndOffset > other.EndOffset)
+}
+
 type WALRecord struct {
+	Position Position // populated by Replay
 	Metadata WALMetadata
 	Span     SpanPayload
 }
@@ -328,6 +339,12 @@ func (w *WAL) AppendRecord(record WALRecord) error {
 // delete segments strictly below the lowest such id, and that cannot be derived
 // from the segment that happens to be active at flush time.
 func (w *WAL) AppendRecordWithSeg(record WALRecord) (uint64, error) {
+	pos, err := w.AppendRecordWithPosition(record)
+	return pos.Segment, err
+}
+
+// AppendRecordWithPosition captures the offset under the same lock as the write.
+func (w *WAL) AppendRecordWithPosition(record WALRecord) (Position, error) {
 	recordSize := recordHeaderSize + payloadEncodedSize(record)
 
 	bufPtr := recordBufPool.Get().(*[]byte)
@@ -350,26 +367,26 @@ func (w *WAL) AppendRecordWithSeg(record WALRecord) (uint64, error) {
 	defer w.mu.Unlock()
 
 	if w.file == nil {
-		return 0, fmt.Errorf("wal is closed")
+		return Position{}, fmt.Errorf("wal is closed")
 	}
 
 	// size > 0 keeps a single oversized record from rotating forever; it gets
 	// a segment to itself instead.
 	if w.size > 0 && w.size+uint64(recordSize) > w.maxSegmentSize {
 		if _, err := w.rotateLocked(); err != nil {
-			return 0, err
+			return Position{}, err
 		}
 	}
 
 	n, err := w.file.Write(buf)
 	w.size += uint64(n)
 	if err != nil {
-		return 0, err
+		return Position{}, err
 	}
 	if err := w.file.Sync(); err != nil {
-		return 0, err
+		return Position{}, err
 	}
-	return w.segmentID, nil
+	return Position{Segment: w.segmentID, EndOffset: w.size}, nil
 }
 
 // Rotate seals the active segment and starts a new one. It returns the id of
@@ -454,7 +471,7 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 	var records []WALRecord
 	for i, id := range ids {
 		// Only the final segment can hold a torn tail from a crash mid-append.
-		segmentRecords, err := replaySegment(w.segmentPath(id), i == len(ids)-1)
+		segmentRecords, err := w.replaySegment(id, i == len(ids)-1)
 		if err != nil {
 			return nil, fmt.Errorf("replay wal segment %d: %w", id, err)
 		}
@@ -463,8 +480,8 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 	return records, nil
 }
 
-func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
-	file, err := os.Open(path)
+func (w *WAL) replaySegment(id uint64, tolerateTornTail bool) ([]WALRecord, error) {
+	file, err := os.Open(w.segmentPath(id))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -474,6 +491,7 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 	defer file.Close()
 
 	reader := bufio.NewReader(file)
+	var offset uint64
 	var records []WALRecord
 	for {
 		header := make([]byte, recordHeaderSize)
@@ -514,7 +532,9 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 		if err != nil {
 			return nil, err
 		}
+		offset += recordHeaderSize + uint64(size)
 		record.Metadata.Version = version
+		record.Position = Position{Segment: id, EndOffset: offset}
 		records = append(records, record)
 	}
 	return records, nil

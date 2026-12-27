@@ -42,6 +42,7 @@ func UnscaleCost(scaled int64) float64 {
 }
 
 type RollupManager struct {
+	liveSnapshot
 	Minute  *Store // 1-minute buckets
 	FiveMin *Store // 5-minute buckets
 	Hour    *Store // 1-hour buckets
@@ -50,10 +51,11 @@ type RollupManager struct {
 
 func NewRollupManager() *RollupManager {
 	return &RollupManager{
-		Minute:  NewStore(WindowSizeMinute),
-		FiveMin: NewStore(WindowSizeFiveMin),
-		Hour:    NewStore(WindowSizeHour),
-		Day:     NewStore(WindowSizeDay),
+		liveSnapshot: newLiveSnapshot(),
+		Minute:       NewStore(WindowSizeMinute),
+		FiveMin:      NewStore(WindowSizeFiveMin),
+		Hour:         NewStore(WindowSizeHour),
+		Day:          NewStore(WindowSizeDay),
 	}
 }
 
@@ -65,6 +67,8 @@ func (m *RollupManager) Add(timestamp int64, model string, cost, tokensIn, token
 }
 
 func (m *RollupManager) GetBucket(window string, key BucketKey) (*Value, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	s, err := m.storeFor(window)
 	if err != nil {
 		return nil, false, err
@@ -74,6 +78,8 @@ func (m *RollupManager) GetBucket(window string, key BucketKey) (*Value, bool, e
 }
 
 func (m *RollupManager) GetBucketInRange(window string, start, end int64) (map[BucketKey]*Value, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	s, err := m.storeFor(window)
 	if err != nil {
 		return nil, err

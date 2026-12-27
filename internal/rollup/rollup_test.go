@@ -3,6 +3,8 @@ package rollup
 import (
 	"os"
 	"testing"
+
+	"github.com/GuhaneshT/WispTraceDB/internal/wal"
 )
 
 // ─── Cost scaling tests ─────────────────────────────────────────────────────
@@ -202,5 +204,47 @@ func TestWriterEmptyFlushErrors(t *testing.T) {
 	}
 	if _, err := os.Stat(RollupPath(dir, WindowMinute)); !os.IsNotExist(err) {
 		t.Fatal("want no rollup file after failed flush, but file exists")
+	}
+}
+
+func TestLiveSnapshotPositionAndRetention(t *testing.T) {
+	dir := t.TempDir()
+	m := NewRollupManager()
+	if loaded, err := m.OpenSnapshot(dir, wal.Position{}); err != nil || loaded {
+		t.Fatalf("open empty snapshot: loaded=%v err=%v", loaded, err)
+	}
+	a := wal.SpanPayload{Timestamp: 65e9, Model: "m", LatencyMs: 5}
+	m.Apply("a", a, wal.Position{Segment: 1, EndOffset: 10})
+	m.Evict(45e9) // A's minute is retained, its coarser windows have expired.
+	if err := m.FlushSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	m = NewRollupManager()
+	if loaded, err := m.OpenSnapshot(dir, wal.Position{Segment: 1, EndOffset: 10}); err != nil || !loaded {
+		t.Fatalf("reopen: loaded=%v err=%v", loaded, err)
+	}
+	defer m.Close()
+	m.Evict(45e9)
+	m.Evict(0) // An earlier snapshot can acquire the lock second.
+	m.Apply("a", wal.SpanPayload{Deleted: true}, wal.Position{Segment: 1, EndOffset: 10})
+	if len(m.Minute.GetAllBuckets()) != 1 {
+		t.Fatal("replayed a record covered by the watermark")
+	}
+	b := wal.SpanPayload{Timestamp: 125e9, Model: "m", LatencyMs: 7}
+	m.Apply("b", b, wal.Position{Segment: 1, EndOffset: 20})
+	if len(m.FiveMin.GetAllBuckets()) != 0 {
+		t.Fatal("revived an expired 5m bucket")
+	}
+	m.Apply("a", wal.SpanPayload{Deleted: true}, wal.Position{Segment: 2, EndOffset: 1})
+	if len(m.Minute.GetAllBuckets()) != 1 {
+		t.Fatal("a delete in the next segment should leave only b")
+	}
+	m.Evict(130e9)
+	if len(m.live) != 0 {
+		t.Fatal("retained expired contributions")
 	}
 }
