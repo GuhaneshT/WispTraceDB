@@ -528,7 +528,7 @@ func (w *WAL) trimTail(id, offset uint64) error {
 	if w.file == nil || id != w.segmentID {
 		return nil
 	}
-	if err := w.file.Truncate(int64(offset)); err != nil {
+	if err := os.Truncate(w.segmentPath(id), int64(offset)); err != nil {
 		return err
 	}
 	w.size = offset
