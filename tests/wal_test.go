@@ -363,6 +363,21 @@ func TestWALReplayToleratesTornTail(t *testing.T) {
 	t.Cleanup(func() { _ = reopened.Close() })
 
 	assertReplay(t, reopened, want[:2])
+
+	// No flush or rotation when the two complete records are already indexed.
+	// A new write must still be readable after another crash.
+	if err := reopened.AppendRecord(want[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := wal.CreateWAL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	assertReplay(t, next, []wal.WALRecord{want[0], want[1], want[0]})
 }
 
 func TestWALReplayRejectsChecksumMismatch(t *testing.T) {

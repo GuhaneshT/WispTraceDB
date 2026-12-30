@@ -388,14 +388,24 @@ func (w *WispTrace) recover() error {
 		return fmt.Errorf("replay wal: %w", err)
 	}
 
-	// Recovery is a two-phase drain: replay every tail record into the session
+	// Only compare the last write per key with the pre-crash index. Skipping
+	// a matching re-insert alone would leave an earlier tombstone buffered.
+	last := make(map[[2]string]int, len(records))
+	for i, record := range records {
+		last[[2]string{record.Span.TraceID, record.Span.SpanID}] = i
+	}
+
+	// Recovery is a two-phase drain: replay the final writes into the session
 	// buffer, then flush everything once. Inline threshold flushes during the
 	// replay are disabled (recovering=true) so no WAL segment is rotated or
 	// reclaimed until the whole replay is in memory; an inline flush that
 	// reclaimed the rotated tail would lose the remaining replayed spans if
 	// this recovery itself crashed partway.
 	w.recovering = true
-	for _, record := range records {
+	for i, record := range records {
+		if last[[2]string{record.Span.TraceID, record.Span.SpanID}] != i {
+			continue
+		}
 		// A crash inside writeSegmentBatch can leave spans already durable
 		// and indexed (segment + index batch committed) while their WAL
 		// records are still present (not reclaimed past the checkpoint).
