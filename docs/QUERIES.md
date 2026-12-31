@@ -133,8 +133,8 @@ db.Sync(ctx)                    // wait until acknowledged spans are visible
 db.Flush(ctx)                   // write buffered spans now (not needed for durability)
 ```
 
-Open with `wisptrace.WithReadYourWrites()` to make every write wait until it is visible. `Flush` is
-useful before copying the data directory.
+Open with `wisptrace.WithReadYourWrites()` to make `Ingest`, `IngestBatch`, `DeleteSpan` and
+`DeleteTrace` wait until the write is visible. `Flush` is useful before copying the data directory.
 
 ## Deleting
 

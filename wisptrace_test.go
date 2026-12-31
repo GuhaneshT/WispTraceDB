@@ -163,6 +163,50 @@ func TestDeleteSpanAndTrace(t *testing.T) {
 	}
 }
 
+func TestReadYourWritesCoversDeletes(t *testing.T) {
+	t.Run("DeleteSpan", func(t *testing.T) {
+		db, ctx := open(t, wisptrace.WithReadYourWrites()), context.Background()
+		if err := db.Ingest(ctx, goodSpan("t", "1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.DeleteSpan(ctx, "t", "1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Span(ctx, "t", "1"); !errors.Is(err, wisptrace.ErrNotFound) {
+			t.Fatalf("span still readable immediately after DeleteSpan: %v", err)
+		}
+		if _, err := db.Trace(ctx, "t"); !errors.Is(err, wisptrace.ErrNotFound) {
+			t.Fatalf("trace still readable immediately after DeleteSpan: %v", err)
+		}
+		page, err := db.Query(ctx, wisptrace.Query{})
+		if err != nil || len(page.Spans) != 0 {
+			t.Fatalf("query after DeleteSpan: %+v, %v", page, err)
+		}
+	})
+
+	t.Run("DeleteTrace", func(t *testing.T) {
+		db, ctx := open(t, wisptrace.WithReadYourWrites()), context.Background()
+		for _, s := range []wisptrace.Span{goodSpan("t", "1"), goodSpan("t", "2"), goodSpan("other", "1")} {
+			if err := db.Ingest(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.DeleteTrace(ctx, "t"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Trace(ctx, "t"); !errors.Is(err, wisptrace.ErrNotFound) {
+			t.Fatalf("trace still readable immediately after DeleteTrace: %v", err)
+		}
+		page, err := db.Query(ctx, wisptrace.Query{})
+		if err != nil || len(page.Spans) != 1 || page.Spans[0].TraceID != "other" {
+			t.Fatalf("query after DeleteTrace: %+v, %v", page, err)
+		}
+		if _, err := db.Span(ctx, "other", "1"); err != nil {
+			t.Fatalf("unrelated span lost: %v", err)
+		}
+	})
+}
+
 func TestQueryAndAggregates(t *testing.T) {
 	db, ctx := open(t, wisptrace.WithReadYourWrites()), context.Background()
 	a, b := goodSpan("t1", "a"), goodSpan("t2", "b")
