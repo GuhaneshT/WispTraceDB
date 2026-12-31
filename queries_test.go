@@ -184,6 +184,9 @@ func TestQueryMutationBetweenPages(t *testing.T) {
 					if err := db.DeleteSpan(ctx, last.TraceID, last.SpanID); err != nil {
 						t.Fatal(err)
 					}
+					if err := db.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
 				}
 				want := []string{"t2", "t3"}
 				if newest {
@@ -247,6 +250,9 @@ func TestQueryCursorReadsCurrentSpans(t *testing.T) {
 		t.Fatalf("after insert: %+v, %v", page, err)
 	}
 	if err := db.DeleteTrace(ctx, "t"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	page, err = db.Query(ctx, q)
