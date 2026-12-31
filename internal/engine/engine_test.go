@@ -1047,6 +1047,33 @@ func TestRecoveryPreservesDeleteAfterFlush(t *testing.T) {
 	assertTraceGone(t, wt2, "t1")
 }
 
+func TestQueryWithCursorOrdersByKey(t *testing.T) {
+	wt, err := CreateWispTraceWithConfig(testConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wt.Close()
+	for _, ts := range []int64{30, 10, 20} {
+		if err := wt.InsertSpan(wal.SpanPayload{TraceID: "t", SpanID: fmt.Sprint(ts), Timestamp: ts}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wt.WaitForIngest()
+	filter := RangeFilter{EndTS: 50}
+	first, cursor, err := wt.QueryWithCursor(filter, 2, "")
+	if err != nil || len(first) != 2 || first[0].Timestamp != 10 || first[1].Timestamp != 20 || cursor == "" {
+		t.Fatalf("first page: %+v, %q, %v", first, cursor, err)
+	}
+	if err := wt.DeleteSpan("t", "20"); err != nil {
+		t.Fatal(err)
+	}
+	wt.WaitForIngest()
+	last, cursor, err := wt.QueryWithCursor(filter, 2, cursor)
+	if err != nil || len(last) != 1 || last[0].Timestamp != 30 || cursor != "" {
+		t.Fatalf("last page: %+v, %q, %v", last, cursor, err)
+	}
+}
+
 func TestTier1AndTier2QueryAPIs(t *testing.T) {
 	wt, err := CreateWispTraceWithConfig(testConfig(t))
 	if err != nil {

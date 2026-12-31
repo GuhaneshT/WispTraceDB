@@ -1279,6 +1279,7 @@ func (w *WispTrace) DeleteTrace(traceID string) error {
 type RangeFilter struct {
 	StartTS, EndTS                         int64
 	AgentID, Model, ToolName, Team, Status string
+	NewestFirst                            bool // ordering for QueryWithCursor only
 }
 
 func (f RangeFilter) matches(s wal.SpanPayload) bool {
@@ -1448,43 +1449,37 @@ func (w *WispTrace) ListTraces(filter RangeFilter, limit int) ([]string, error) 
 	return traceIDs, nil
 }
 
-// QueryWithCursor returns a paginated slice of matching spans starting from cursor, up to pageSize.
-// It returns the slice of spans and an opaque nextCursor string. An empty nextCursor means no more results.
-//
-// IMPORTANT: This implementation re-runs the full RangeQuery for each page and uses a numeric
-// offset as the cursor. The cursor is not a stable snapshot: concurrent flushes, compactions, or
-// inserts can change the underlying result set, so clients may skip or see spans duplicated across
-// pages. Treat it as "best-effort pagination" rather than a strongly consistent cursor.
+// QueryWithCursor returns up to pageSize matches strictly after cursor in
+// query order. It evaluates the full range each time. An empty next cursor
+// means there are no further matches.
 func (w *WispTrace) QueryWithCursor(filter RangeFilter, pageSize int, cursor string) ([]wal.SpanPayload, string, error) {
+	var after wal.SpanPayload
+	if cursor != "" {
+		var err error
+		after, err = decodeCursor(cursor, filter.NewestFirst)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 	spans, err := w.RangeQuery(filter)
 	if err != nil {
 		return nil, "", err
 	}
-
-	offset := 0
-	if cursor != "" {
-		parsed, err := strconv.Atoi(cursor)
-		if err != nil {
-			return nil, "", fmt.Errorf("invalid cursor: %w", err)
-		}
-		if parsed > 0 {
-			offset = parsed
-		}
-	}
-
-	if offset >= len(spans) || pageSize <= 0 {
+	if pageSize <= 0 {
 		return []wal.SpanPayload{}, "", nil
 	}
-
-	end := offset + pageSize
-	nextCursor := ""
-	if end < len(spans) {
-		nextCursor = strconv.Itoa(end)
-	} else {
-		end = len(spans)
+	SortSpans(spans, filter.NewestFirst)
+	if cursor != "" {
+		// The boundary may have disappeared through deletion or retention.
+		i := sort.Search(len(spans), func(i int) bool {
+			return spanLess(&after, &spans[i], filter.NewestFirst)
+		})
+		spans = spans[i:]
 	}
-
-	return spans[offset:end], nextCursor, nil
+	if len(spans) <= pageSize {
+		return spans, "", nil
+	}
+	return spans[:pageSize], encodeCursor(&spans[pageSize-1], filter.NewestFirst), nil
 }
 
 // QueryByModel returns all live spans matching the given model within [startTS, endTS].

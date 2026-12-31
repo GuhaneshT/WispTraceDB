@@ -187,9 +187,8 @@ func (db *DB) Trace(ctx context.Context, traceID string) ([]Span, error) {
 	if !found || len(ps) == 0 {
 		return nil, ErrNotFound
 	}
-	spans := fromPayloads(ps)
-	sortSpans(spans, false)
-	return spans, nil
+	engine.SortSpans(ps, false)
+	return fromPayloads(ps), nil
 }
 
 // DeleteSpan durably deletes one span. Deleting an absent span is a no-op.
