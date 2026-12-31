@@ -166,8 +166,10 @@ for _, b := range buckets {
 ```
 
 Windows are `WindowMinute`, `WindowFiveMinutes`, `WindowHour`, and `WindowDay`. Buckets are
-model-only by design and aligned to whole UTC windows. See [docs/QUERIES.md](docs/QUERIES.md) for the
-exact bucket rules and why they can over-count.
+grouped by model and aligned to whole UTC windows. Each live (trace ID, span ID) contributes once.
+A retry leaves the totals unchanged. An update replaces the earlier contribution, even across
+models or windows. Deleting the span removes it, and reinserting it counts it once again.
+See [docs/QUERIES.md](docs/QUERIES.md) for the exact bucket rules.
 
 ## Ingest paths
 
@@ -242,7 +244,11 @@ the WAL tail, skips records already indexed, flushes the rest, and reconciles th
   yet, and parallel writers do not speed things up.
 - Most aggregates scan the range you ask for. There is no time index or secondary index.
 - Paging is positional; concurrent inserts, deletes, or expiry can shift later pages.
-- Rollups are model-only, counted at ingest, and can over-count retries or later-deleted spans.
+- Rollups keep one set of metrics per retained span plus latency counts per bucket. On the first
+  open of an older database, the engine reads live indexed spans to rebuild the rollups. Keep
+  `segments/rollup_live_v2/` and all numbered WAL files together in backups, including the empty
+  active WAL. Opening a snapshot ahead of the available WAL fails to prevent missed writes.
+  Avoid switching back to an older writer.
 - Retention is segment-granular, so some old spans can outlive the cutoff.
 - Durations are stored in whole milliseconds; timestamps must be between the years 2000 and 2100.
 - One process per directory. There is no replication or clustering.
@@ -296,7 +302,7 @@ Requires Go 1.23 or newer. Pure Go; no cgo.
 ## Roadmap
 
 Near term: tag `v0.1.0`, add compilable examples and `Example` tests, an OpenTelemetry Go SDK
-exporter, an OTLP handler with gzip, stable pagination, rollup retry deduplication, and a current
+exporter, an OTLP handler with gzip, stable pagination and a current
 benchmark run. See [ROADMAP.md](ROADMAP.md).
 
 ## Contributing

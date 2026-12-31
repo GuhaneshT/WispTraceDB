@@ -193,7 +193,7 @@ func (db *DB) Trace(ctx context.Context, traceID string) ([]Span, error) {
 }
 
 // DeleteSpan durably deletes one span. Deleting an absent span is a no-op.
-// A span already counted in an aggregate keeps its contribution there.
+// Its contribution is removed from aggregates when the delete is processed.
 func (db *DB) DeleteSpan(ctx context.Context, traceID, spanID string) error {
 	if err := db.check(ctx); err != nil {
 		return err

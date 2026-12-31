@@ -265,9 +265,7 @@ func TestSessionTombstoneSupersedesFlushedLiveRecord(t *testing.T) {
 	}
 }
 
-// A deleted span must not inflate cost, token, or latency aggregates. The rollup
-// stores are additive with no decrement path, so a tombstone that reaches Add
-// is counted for the lifetime of the window.
+// Deletion removes the live span's entire contribution.
 func TestTombstonedSpanNotCountedInRollups(t *testing.T) {
 	wt, err := CreateWispTraceWithConfig(testConfig(t))
 	if err != nil {
@@ -300,8 +298,8 @@ func TestTombstonedSpanNotCountedInRollups(t *testing.T) {
 		t.Fatalf("Flush() error = %v", err)
 	}
 
-	if got := rollupSpanCount(t, wt); got != 1 {
-		t.Fatalf("rollup count after tombstone = %d, want 1 — the deleted span was counted", got)
+	if got := rollupSpanCount(t, wt); got != 0 {
+		t.Fatalf("rollup count after tombstone = %d, want 0", got)
 	}
 }
 
@@ -536,4 +534,49 @@ func TestDeleteSpanDurableAcrossCrash(t *testing.T) {
 		t.Fatalf("deleted span was resurrected after crash recovery: %+v", span)
 	}
 	assertTraceGone(t, wt2, "t1")
+}
+
+// The last WAL write restores the indexed value. Skipping just that write
+// during recovery would let the preceding delete or update win instead.
+func TestRecoverRestoresIndexedValueAfterIntermediateWrite(t *testing.T) {
+	for _, action := range []string{"delete", "update"} {
+		t.Run(action, func(t *testing.T) {
+			cfg := testConfig(t)
+			wt, err := CreateWispTraceWithConfig(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := testSpan("t1", "s1", 100)
+			insertAndFlush(t, wt, live)
+
+			if action == "delete" {
+				err = wt.DeleteSpan(live.TraceID, live.SpanID)
+			} else {
+				updated := live
+				updated.TokensIn++
+				err = wt.InsertSpan(updated)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := wt.InsertSpan(live); err != nil {
+				t.Fatal(err)
+			}
+			wt.WaitForIngest()
+			if err := wt.CloseWithoutFlush(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopened, err := CreateWispTraceWithConfig(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			got, found, err := reopened.GetSpan(live.TraceID, live.SpanID)
+			if err != nil || !found || !spansEqual(got, live) {
+				t.Fatalf("GetSpan after recovery = %+v, found=%v, err=%v, want %+v", got, found, err, live)
+			}
+			assertConsistent(t, reopened)
+		})
+	}
 }

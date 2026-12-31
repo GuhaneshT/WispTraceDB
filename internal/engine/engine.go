@@ -73,11 +73,11 @@ type WispTraceConfig struct {
 // carries the WAL segment holding its record, which is the only other place
 // that copy exists until the flush commits.
 //
-// walSeg is 0 for a span replayed out of the WAL during recovery: that copy is
+// The position is zero for a span replayed out of the WAL during recovery: that copy is
 // already on disk by definition and was never registered in the pending set.
 type pendingSpan struct {
-	span   wal.SpanPayload
-	walSeg uint64
+	span wal.SpanPayload
+	pos  wal.Position
 }
 
 type traceState struct {
@@ -279,24 +279,18 @@ func CreateWispTraceWithConfig(config WispTraceConfig) (*WispTrace, error) {
 	// computeNextSegmentID.
 	nextSegmentID, err := computeNextSegmentID(config.SegmentDir, wt.manifest, lastConfirmedSegment)
 	if err != nil {
-		wt.Close()
+		wt.CloseWithoutFlush()
 		return nil, fmt.Errorf("compute next segment id: %w", err)
 	}
 	wt.nextSegmentID = nextSegmentID
 
-	// 1. Load Rollup Snapshots
-	if err := wt.loadRollupSnapshots(); err != nil {
-		wt.Close()
-		return nil, fmt.Errorf("load rollup snapshots: %w", err)
-	}
-
-	// 2. Recover un-checkpointed WAL spans (tail)
+	// Restore rollups and un-checkpointed WAL spans before starting workers.
 	if err := wt.recover(); err != nil {
-		wt.Close()
+		wt.CloseWithoutFlush()
 		return nil, fmt.Errorf("recover: %w", err)
 	}
 
-	// 3. Start background loops
+	// Start background loops
 	wt.bgWg.Add(4)
 	go wt.ingestLoop()
 	go wt.segmentFlushLoop()
@@ -356,39 +350,68 @@ func computeNextSegmentID(segDir string, manifest *segment.Manifest, lastConfirm
 	return maxID + 1, nil
 }
 
-func (w *WispTrace) loadRollupSnapshots() error {
-	windows := []struct {
-		name string
-		size int64
-		dest **rollup.Store
-	}{
-		{rollup.WindowMinute, rollup.WindowSizeMinute, &w.rollups.Minute},
-		{rollup.WindowFiveMin, rollup.WindowSizeFiveMin, &w.rollups.FiveMin},
-		{rollup.WindowHour, rollup.WindowSizeHour, &w.rollups.Hour},
-		{rollup.WindowDay, rollup.WindowSizeDay, &w.rollups.Day},
+func (w *WispTrace) restoreRollups(records []wal.WALRecord) error {
+	tail := wal.Position{Segment: w.wal.CurrentSegment()}
+	if n := len(records); n > 0 && records[n-1].Position.Segment == tail.Segment {
+		tail = records[n-1].Position
+	}
+	loaded, err := w.rollups.OpenSnapshot(w.config.SegmentDir, tail)
+	if err != nil {
+		return err
+	}
+	if !loaded {
+		// Older snapshots contain totals only. Their contributors cannot be
+		// inferred, so seed from the live index once before replaying the tail.
+		entries, err := w.index.ScanAll()
+		if err != nil {
+			return err
+		}
+		// The WAL has the latest value for these keys and may be the only
+		// readable copy if the crash interrupted a segment write.
+		for _, r := range records {
+			delete(entries, segment.CompositeKey(r.Span.TraceID, r.Span.SpanID))
+		}
+		for key, loc := range entries {
+			reader, release, err := w.acquireSegment(loc.SegmentID)
+			if err != nil {
+				return err
+			}
+			span, err := reader.ReadAt(loc.Offset)
+			_ = release.Release()
+			if err != nil {
+				return fmt.Errorf("read span for rollup migration: %w", err)
+			}
+			w.rollups.Apply(key, span, wal.Position{})
+		}
 	}
 
-	for _, win := range windows {
-		path := rollup.RollupPath(w.config.SegmentDir, win.name)
-		store, err := rollup.ReadSnapshot(path, win.size)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue // perfectly fine on first boot
-			}
-			return fmt.Errorf("failed to load %s rollup: %w", win.name, err)
-		}
-		*win.dest = store
+	// Either the index or the rollup snapshot may have been committed first.
+	// Restore the rollups independently, even for records the index can skip.
+	for _, record := range records {
+		s := record.Span
+		w.rollups.Apply(segment.CompositeKey(s.TraceID, s.SpanID), s, record.Position)
 	}
+	w.rollups.Evict(time.Now().Add(-w.config.RetentionPeriod).UnixNano())
 	return nil
 }
 
 func (w *WispTrace) recover() error {
 	records, err := w.wal.Replay()
+	if err == nil {
+		err = w.restoreRollups(records)
+	}
 	if err != nil {
 		return fmt.Errorf("replay wal: %w", err)
 	}
 
-	// Recovery is a two-phase drain: replay every tail record into the session
+	// Only compare the last write per key with the pre-crash index. Skipping
+	// a matching re-insert alone would leave an earlier tombstone buffered.
+	last := make(map[[2]string]int, len(records))
+	for i, record := range records {
+		last[[2]string{record.Span.TraceID, record.Span.SpanID}] = i
+	}
+
+	// Recovery is a two-phase drain: replay the final writes into the session
 	// buffer, then flush everything once. Inline threshold flushes during the
 	// replay are disabled (recovering=true) so no WAL segment is rotated or
 	// reclaimed until the whole replay is in memory; an inline flush that
@@ -404,22 +427,12 @@ func (w *WispTrace) recover() error {
 	// holds a different one, so "not indexed") and then skip the newest (index
 	// holds exactly it), and the flush would overwrite the newer version with the
 	// older one, or let an old tombstone erase a re-inserted span. Only a key's
-	// last WAL record is authoritative, and a flush collapses a batch to that
-	// last write anyway, so earlier records for the same key are dropped here.
-	lastWrite := make(map[string]int, len(records))
+	// last WAL record is authoritative (see `last` above), and a flush collapses a
+	// batch to that last write anyway, so earlier records for the same key are
+	// not buffered. Their rollup contribution is NOT lost: restoreRollups already
+	// applied every record, idempotently and by WAL position, before this loop.
 	for i, record := range records {
-		lastWrite[segment.CompositeKey(record.Span.TraceID, record.Span.SpanID)] = i
-	}
-	for i, record := range records {
-		if lastWrite[segment.CompositeKey(record.Span.TraceID, record.Span.SpanID)] != i {
-			// Superseded by a later WAL record for the same key: never buffered
-			// or flushed (that would overwrite the newer version). Its rollup
-			// contribution is kept exactly as before this change — counted iff
-			// the old per-record already-indexed check would not have skipped it
-			// — so recovery-time rollups do not change.
-			if !w.spanAlreadyIndexed(record.Span) {
-				w.countRollup(record.Span)
-			}
+		if last[[2]string{record.Span.TraceID, record.Span.SpanID}] != i {
 			continue
 		}
 		// A crash inside writeSegmentBatch can leave spans already durable
@@ -585,6 +598,13 @@ func (w *WispTrace) InsertSpan(span wal.SpanPayload) error {
 // beginInsert admits the insert and performs the durable append. It is split
 // from finishInsert only so a test can hold an insert between "its record is in
 // the WAL, in order" and "it is acknowledged".
+//
+// Ingest order must equal WAL order, because rollup state (rollup.Apply) records
+// the WAL position it covers and silently skips anything at or below it. The WAL
+// registration hook queues the entry in ticket order and the ingest loop consumes
+// that queue strictly in order, so the append itself does NOT need to run under
+// ingestWgMu: holding a lock across the append would serialise every writer's
+// fsync and defeat group commit. ingestWgMu is held only to admit the insert.
 func (w *WispTrace) beginInsert(span wal.SpanPayload) (*ingestEntry, error) {
 	// Admission: bounds in-flight inserts (and so the encoded buffers of callers
 	// parked inside the WAL), as the old channel capacity bounded the queue.
@@ -651,14 +671,14 @@ func (w *WispTrace) wakeIngest() {
 // appendOrdered is appendTracked plus queueing the entry in WAL order. The hook
 // runs under the WAL mutex, so queue order is ticket order. Lock order: WAL
 // mutex, then walPendingMu or orderMu (each a leaf).
-func (w *WispTrace) appendOrdered(entry *ingestEntry) (uint64, error) {
-	return w.wal.AppendRecordTracked(wal.WALRecord{Span: entry.ps.span}, func(segID uint64) {
+func (w *WispTrace) appendOrdered(entry *ingestEntry) (wal.Position, error) {
+	return w.wal.AppendRecordTracked(wal.WALRecord{Span: entry.ps.span}, func(pos wal.Position) {
 		w.walPendingMu.Lock()
-		w.walPending[segID]++
+		w.walPending[pos.Segment]++
 		w.walPendingMu.Unlock()
 
 		w.orderMu.Lock()
-		entry.ps.walSeg = segID
+		entry.ps.pos = pos
 		entry.queued = true
 		w.orderQ = append(w.orderQ, entry)
 		w.orderMu.Unlock()
@@ -708,10 +728,13 @@ func (w *WispTrace) popReadyIngest() *ingestEntry {
 // Lock order: the WAL mutex is held when the hook takes walPendingMu. So
 // nothing may call into the WAL while holding walPendingMu (see
 // releaseWALPending).
-func (w *WispTrace) appendTracked(span wal.SpanPayload) (uint64, error) {
-	return w.wal.AppendRecordTracked(wal.WALRecord{Span: span}, func(segID uint64) {
+//
+// It returns the record's end Position (segment and offset), the same value the
+// ordered path stores in pendingSpan.pos.
+func (w *WispTrace) appendTracked(span wal.SpanPayload) (wal.Position, error) {
+	return w.wal.AppendRecordTracked(wal.WALRecord{Span: span}, func(pos wal.Position) {
 		w.walPendingMu.Lock()
-		w.walPending[segID]++
+		w.walPending[pos.Segment]++
 		w.walPendingMu.Unlock()
 	})
 }
@@ -779,21 +802,15 @@ func (w *WispTrace) WaitForIngest() *WispTrace {
 func (w *WispTrace) processSpan(ps pendingSpan) {
 	span := ps.span
 
-	// Feed Rollups. Cost must go through rollup.ScaleCost — span.Cost is a
-	// float64 dollar amount (almost always < $1 for a single LLM span), and
-	// a bare int64(span.Cost) truncates it to zero.
-	//
-	// A tombstone contributes nothing. The rollup stores are purely additive
-	// (Count++, SumCost += cost) and have no decrement path anywhere in the
-	// package, so counting a deleted span would inflate every aggregate for
-	// the lifetime of the window. This closes the case where a span is
-	// tombstoned before it is counted; a span that was already counted and is
-	// deleted later still keeps its contribution, because reversing it is an
-	// exact operation for Count/SumCost/SumTokens but NOT for MinLatencyMs /
-	// MaxLatencyMs — un-minimising those needs a per-bucket latency
-	// distribution the store does not keep. That residual leak is tracked as
-	// an open design question rather than assumed away here.
-	w.countRollup(span)
+	// Feed Rollups. Apply is keyed per span and idempotent by WAL position: a retry,
+	// an overwrite, a delete and a WAL replay each leave exactly one contribution
+	// per live span, and a tombstone removes the previous one. It relies on spans
+	// arriving here in WAL order, which the ordered ingest queue guarantees (a
+	// record at or below the covered position is skipped as already applied). During
+	// recovery restoreRollups has already applied the replayed records.
+	if !w.recovering {
+		w.rollups.Apply(segment.CompositeKey(span.TraceID, span.SpanID), span, ps.pos)
+	}
 
 	// Feed Session Buffer. The WAL segment id rides along so the flush that
 	// eventually persists this span can release exactly its record.
@@ -812,15 +829,6 @@ func (w *WispTrace) processSpan(ps pendingSpan) {
 
 	if needsFlush && !w.recovering {
 		_ = w.flushAllSessions()
-	}
-}
-
-// countRollup feeds one span into the rollups (see the tombstone note in
-// processSpan). Split out so recovery can keep a superseded WAL record's
-// rollup contribution without also buffering it for a flush.
-func (w *WispTrace) countRollup(span wal.SpanPayload) {
-	if !span.Deleted {
-		w.rollups.Add(span.Timestamp, span.Model, rollup.ScaleCost(span.Cost), int64(span.TokensIn), int64(span.TokensOut), span.LatencyMs)
 	}
 }
 
@@ -871,7 +879,10 @@ func (w *WispTrace) flushExpiredSessions() {
 
 func (w *WispTrace) flushAllSessions() error {
 	var toFlush []pendingSpan
-	w.flushMu.Lock() // before the snapshot; see flushExpiredSessions
+	// Serialise the drain as well as the write so a later batch cannot commit
+	// ahead of an earlier batch for the same key: flushMu is taken before the
+	// snapshot (see flushExpiredSessions).
+	w.flushMu.Lock()
 	defer w.flushMu.Unlock()
 	w.sessionMu.Lock()
 	for traceID, state := range w.sessionBuffer {
@@ -1125,15 +1136,15 @@ func (w *WispTrace) releaseWALPending(batch []pendingSpan) error {
 	w.walPendingMu.Lock()
 
 	for _, ps := range batch {
-		if ps.walSeg == 0 {
+		if ps.pos.Segment == 0 {
 			// Replayed out of the WAL at startup: on disk already, never
 			// registered as pending.
 			continue
 		}
-		if w.walPending[ps.walSeg] <= 1 {
-			delete(w.walPending, ps.walSeg)
+		if w.walPending[ps.pos.Segment] <= 1 {
+			delete(w.walPending, ps.pos.Segment)
 		} else {
-			w.walPending[ps.walSeg]--
+			w.walPending[ps.pos.Segment]--
 		}
 	}
 
@@ -1192,43 +1203,10 @@ func (w *WispTrace) rollupSnapshotLoop() {
 	}
 }
 
-// flushRollups evicts buckets past RetentionPeriod and snapshots every
-// window's remaining buckets to disk. Returns the first write error
-// encountered (if any) so callers on the correctness-critical path (see
-// writeSegmentBatch) can decide whether to proceed; the periodic background
-// caller (rollupSnapshotLoop) discards it and just retries on the next tick.
+// Persist the changes and WAL watermark together before releasing any WAL.
 func (w *WispTrace) flushRollups() error {
-	cutoff := time.Now().Add(-w.config.RetentionPeriod).UnixNano()
-
-	w.rollups.Minute.Evict(cutoff)
-	w.rollups.FiveMin.Evict(cutoff)
-	w.rollups.Hour.Evict(cutoff)
-	w.rollups.Day.Evict(cutoff)
-
-	windows := []struct {
-		name  string
-		size  int64
-		store *rollup.Store
-	}{
-		{rollup.WindowMinute, rollup.WindowSizeMinute, w.rollups.Minute},
-		{rollup.WindowFiveMin, rollup.WindowSizeFiveMin, w.rollups.FiveMin},
-		{rollup.WindowHour, rollup.WindowSizeHour, w.rollups.Hour},
-		{rollup.WindowDay, rollup.WindowSizeDay, w.rollups.Day},
-	}
-
-	for _, win := range windows {
-		writer := rollup.NewWriter()
-		buckets := win.store.GetAllBuckets()
-		for key, val := range buckets {
-			writer.Add(rollup.AggregatedMetrics{BucketKey: key, Value: *val})
-		}
-		if writer.Len() > 0 {
-			if err := writer.Flush(w.config.SegmentDir, win.name, win.size); err != nil {
-				return fmt.Errorf("flush %s rollup snapshot: %w", win.name, err)
-			}
-		}
-	}
-	return nil
+	w.rollups.Evict(time.Now().Add(-w.config.RetentionPeriod).UnixNano())
+	return w.rollups.FlushSnapshot()
 }
 
 func (w *WispTrace) compactionLoop() {
@@ -2079,6 +2057,11 @@ func (w *WispTrace) Close() error {
 	}
 
 	// 4. Close underlying resources
+	if w.rollups != nil {
+		if err := w.rollups.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("rollup close: %w", err))
+		}
+	}
 	if w.wal != nil {
 		if err := w.wal.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("wal close: %w", err))
@@ -2113,6 +2096,11 @@ func (w *WispTrace) CloseWithoutFlush() error {
 	w.cancel()
 	w.bgWg.Wait()
 
+	if w.rollups != nil {
+		if err := w.rollups.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("rollup close: %w", err))
+		}
+	}
 	if w.wal != nil {
 		if err := w.wal.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("wal close: %w", err))

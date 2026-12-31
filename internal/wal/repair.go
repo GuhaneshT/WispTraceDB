@@ -116,7 +116,15 @@ func repairTornTailSync(path string, syncDirFn func(string) error) (int64, error
 	if state != tailTorn || validEnd == size {
 		return 0, nil
 	}
+	return cutTail(path, validEnd, size, syncDirFn)
+}
 
+// cutTail removes path[validEnd:size], first preserving those bytes in a
+// ".torn-<unixnano>" sidecar that is made durable (data and directory entry)
+// before the original is truncated. It returns the number of bytes cut. Both the
+// repair at open and Replay's fallback trim go through it, so no code path ever
+// discards WAL bytes without keeping them.
+func cutTail(path string, validEnd, size int64, syncDirFn func(string) error) (int64, error) {
 	src, err := os.Open(path)
 	if err != nil {
 		return 0, err

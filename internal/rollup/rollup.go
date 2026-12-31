@@ -21,14 +21,17 @@ type Value struct {
 
 type Store struct {
 	WindowSize int64
+	cutoff     int64
 	mu         sync.Mutex
 	buckets    map[BucketKey]*Value
+	latencies  map[BucketKey]map[int64]int64
 }
 
 func NewStore(windowSize int64) *Store {
 	return &Store{
 		WindowSize: windowSize,
 		buckets:    make(map[BucketKey]*Value),
+		latencies:  make(map[BucketKey]map[int64]int64),
 	}
 }
 
@@ -37,12 +40,19 @@ func (s *Store) Add(timestamp int64, model string, cost int64, tokensIn int64, t
 	defer s.mu.Unlock()
 
 	bucketStart := (timestamp / s.WindowSize) * s.WindowSize
+	if bucketStart < s.cutoff {
+		return
+	}
 
 	key := BucketKey{
 		WindowStart: bucketStart,
 		Model:       model,
 	}
 
+	if s.latencies[key] == nil {
+		s.latencies[key] = make(map[int64]int64)
+	}
+	s.latencies[key][latencyMs]++
 	if val, ok := s.buckets[key]; ok {
 		val.Count++
 		val.SumCost += cost
@@ -69,6 +79,41 @@ func (s *Store) Add(timestamp int64, model string, cost int64, tokensIn int64, t
 		SumLatencyMs: latencyMs,
 		MinLatencyMs: latencyMs,
 		MaxLatencyMs: latencyMs,
+	}
+}
+
+// Remove the previous contribution, retaining exact extrema even when
+// several spans share the minimum or maximum latency.
+func (s *Store) remove(old contribution) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := BucketKey{WindowStart: old.Timestamp / s.WindowSize * s.WindowSize, Model: old.Model}
+	v := s.buckets[key]
+	if v == nil {
+		return // this window has already expired
+	}
+	if v.Count == 1 {
+		delete(s.buckets, key)
+		delete(s.latencies, key)
+		return
+	}
+	v.Count--
+	v.SumCost -= ScaleCost(old.Cost)
+	v.SumTokensIn -= int64(old.TokensIn)
+	v.SumTokensOut -= int64(old.TokensOut)
+	v.SumLatencyMs -= old.LatencyMs
+
+	counts := s.latencies[key]
+	counts[old.LatencyMs]--
+	if counts[old.LatencyMs] == 0 {
+		delete(counts, old.LatencyMs)
+		if old.LatencyMs == v.MinLatencyMs || old.LatencyMs == v.MaxLatencyMs {
+			v.MinLatencyMs, v.MaxLatencyMs = v.MaxLatencyMs, v.MinLatencyMs
+			for ms := range counts {
+				v.MinLatencyMs = min(v.MinLatencyMs, ms)
+				v.MaxLatencyMs = max(v.MaxLatencyMs, ms)
+			}
+		}
 	}
 }
 
@@ -119,6 +164,7 @@ func (s *Store) Evict(start int64) map[BucketKey]*Value {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.cutoff = start
 	evicted := make(map[BucketKey]*Value)
 
 	for key, value := range s.buckets {
@@ -126,6 +172,7 @@ func (s *Store) Evict(start int64) map[BucketKey]*Value {
 			valueCopy := *value
 			evicted[key] = &valueCopy
 			delete(s.buckets, key)
+			delete(s.latencies, key)
 		}
 	}
 	return evicted

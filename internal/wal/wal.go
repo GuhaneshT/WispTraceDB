@@ -150,7 +150,18 @@ type SpanPayload struct {
 	Deleted      bool    // Whether this span has been marked deleted
 }
 
+// Position is the end of a complete, synced record. It is derived from the
+// segment and byte count, so the on-disk WAL format is unchanged.
+type Position struct {
+	Segment, EndOffset uint64
+}
+
+func (p Position) After(other Position) bool {
+	return p.Segment > other.Segment || (p.Segment == other.Segment && p.EndOffset > other.EndOffset)
+}
+
 type WALRecord struct {
+	Position Position // populated by Replay
 	Metadata WALMetadata
 	Span     SpanPayload
 }
@@ -623,10 +634,20 @@ func (w *WAL) AppendRecord(record WALRecord) error {
 // delete segments strictly below the lowest such id, and that cannot be derived
 // from the segment that happens to be active at flush time.
 func (w *WAL) AppendRecordWithSeg(record WALRecord) (uint64, error) {
+	pos, err := w.AppendRecordWithPosition(record)
+	return pos.Segment, err
+}
+
+// AppendRecordWithPosition appends a record and returns the position of its end:
+// the segment that holds it and the byte offset just past it. Both are captured
+// under the same lock as the write, so the position is exact even with many
+// concurrent writers. The offset is what lets rollup state say precisely which
+// WAL prefix it covers.
+func (w *WAL) AppendRecordWithPosition(record WALRecord) (Position, error) {
 	return w.AppendRecordTracked(record, nil)
 }
 
-// AppendRecordTracked is AppendRecordWithSeg plus a hook for ownership
+// AppendRecordTracked is AppendRecordWithPosition plus a hook for ownership
 // bookkeeping. onWritten (if non-nil) runs exactly once, under the WAL mutex,
 // right after the record is successfully written to the segment it reports and
 // BEFORE the caller waits for the covering fsync. So a record is registered by
@@ -639,9 +660,13 @@ func (w *WAL) AppendRecordWithSeg(record WALRecord) (uint64, error) {
 // It returns only after an fsync that covers the record has completed (I1). An
 // error means the record is NOT acknowledged, but is not proof it is absent
 // from disk: after an fsync failure the record may still replay on restart.
-func (w *WAL) AppendRecordTracked(record WALRecord, onWritten func(segmentID uint64)) (uint64, error) {
+//
+// The hook receives the record's end Position. Positions are strictly increasing
+// in ticket order, because the ticket and the offset are assigned together under
+// the WAL mutex.
+func (w *WAL) AppendRecordTracked(record WALRecord, onWritten func(Position)) (Position, error) {
 	if err := validateRecord(record); err != nil {
-		return 0, err
+		return Position{}, err
 	}
 	recordSize := recordHeaderSize + payloadEncodedSize(record)
 
@@ -679,7 +704,7 @@ func (w *WAL) AppendRecordTracked(record WALRecord, onWritten func(segmentID uin
 	// wake-up instead of being trusted across it.
 	for {
 		if err := w.usableLocked(); err != nil {
-			return 0, err
+			return Position{}, err
 		}
 		if w.outstandingTooHighLocked() {
 			w.cond.Wait()
@@ -687,7 +712,7 @@ func (w *WAL) AppendRecordTracked(record WALRecord, onWritten func(segmentID uin
 		}
 		if w.needsRotationLocked(recordSize) {
 			if err := w.rotateForAppendLocked(recordSize); err != nil {
-				return 0, err
+				return Position{}, err
 			}
 			continue
 		}
@@ -704,15 +729,15 @@ func (w *WAL) AppendRecordTracked(record WALRecord, onWritten func(segmentID uin
 		// A partial record in the middle of the file would corrupt every later
 		// append, and other writers are queued right behind this one. Fatal.
 		w.setBrokenLocked(fmt.Errorf("wal write: %w", err))
-		return 0, w.fatalErr
+		return Position{}, w.fatalErr
 	}
 
 	w.writtenTicket++
 	ticket := w.writtenTicket
 	w.writtenBytes += uint64(n)
-	seg := w.segmentID
+	pos := Position{Segment: w.segmentID, EndOffset: w.size}
 	if onWritten != nil {
-		onWritten(seg)
+		onWritten(pos)
 	}
 	if w.lingering {
 		w.cond.Broadcast() // a leader is waiting for more records
@@ -722,7 +747,7 @@ func (w *WAL) AppendRecordTracked(record WALRecord, onWritten func(segmentID uin
 		// Durable first: a ticket already confirmed keeps its success even if
 		// a later round failed.
 		if ticket <= w.durableTicket {
-			return seg, nil
+			return pos, nil
 		}
 		// A broken WAL fails an unconfirmed ticket only once no fsync is in
 		// flight. While one is, this ticket may be covered by it: a concurrent
@@ -733,7 +758,7 @@ func (w *WAL) AppendRecordTracked(record WALRecord, onWritten func(segmentID uin
 		// syncInProgress and broadcasts when it finishes, so this cannot hang.
 		if w.broken {
 			if !w.syncInProgress {
-				return 0, w.fatalErr
+				return Position{}, w.fatalErr
 			}
 			w.cond.Wait()
 			continue
@@ -989,7 +1014,8 @@ func (w *WAL) InjectFailure(cause error) {
 	w.setBrokenLocked(cause)
 }
 
-// Replay reads every segment in order after a restart or crash.
+// Replay reads every segment in order after a restart or crash. A partial
+// append is removed before another record can be written after it.
 func (w *WAL) Replay() ([]WALRecord, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1047,7 +1073,7 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 	var records []WALRecord
 	for i, id := range ids {
 		// Only the final segment can hold a torn tail from a crash mid-append.
-		segmentRecords, err := replaySegment(w.segmentPath(id), i == len(ids)-1)
+		segmentRecords, err := w.replaySegment(id, i == len(ids)-1)
 		if err != nil {
 			return nil, fmt.Errorf("replay wal segment %d: %w", id, err)
 		}
@@ -1056,8 +1082,8 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 	return records, nil
 }
 
-func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
-	file, err := os.Open(path)
+func (w *WAL) replaySegment(id uint64, tolerateTornTail bool) ([]WALRecord, error) {
+	file, err := os.Open(w.segmentPath(id))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -1067,6 +1093,7 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 	defer file.Close()
 
 	reader := bufio.NewReader(file)
+	var offset uint64
 	var records []WALRecord
 	for {
 		header := make([]byte, recordHeaderSize)
@@ -1077,7 +1104,7 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 			// A short header is a partial append; anything else is a real
 			// read failure.
 			if tolerateTornTail && errors.Is(err, io.ErrUnexpectedEOF) {
-				break
+				return records, w.trimTail(id, offset)
 			}
 			return nil, err
 		}
@@ -1094,7 +1121,7 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 		payload := make([]byte, size)
 		if _, err := io.ReadFull(reader, payload); err != nil {
 			if tolerateTornTail && (err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF)) {
-				break
+				return records, w.trimTail(id, offset)
 			}
 			return nil, err
 		}
@@ -1107,10 +1134,44 @@ func replaySegment(path string, tolerateTornTail bool) ([]WALRecord, error) {
 		if err != nil {
 			return nil, err
 		}
+		offset += recordHeaderSize + uint64(size)
 		record.Metadata.Version = version
+		record.Position = Position{Segment: id, EndOffset: offset}
 		records = append(records, record)
 	}
 	return records, nil
+}
+
+// trimTail cuts an incomplete final record out of the ACTIVE segment so the next
+// append cannot land after it and shift the framing of every later record. A
+// no-op recovery can leave the active segment open for appends, so this must
+// also run from Replay, not only at open.
+//
+// Normally createWAL has already repaired a torn tail before the segment was
+// opened and there is nothing to cut. This is the fallback for a tail that open
+// classified as not-repairable (for example one longer than a single record could
+// be), which would otherwise be left in front of new appends. The cut bytes go
+// through cutTail, so they are preserved in a ".torn-*" sidecar and never
+// silently discarded; the segment's size accounting is updated to match.
+func (w *WAL) trimTail(id, offset uint64) error {
+	if w.file == nil || id != w.segmentID {
+		return nil
+	}
+	path := w.segmentPath(id)
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if uint64(info.Size()) <= offset {
+		return nil
+	}
+	cut, err := cutTail(path, int64(offset), info.Size(), w.syncDirFn)
+	if err != nil {
+		return err
+	}
+	w.size = offset
+	w.tailRepairedBytes += cut
+	return nil
 }
 
 // Reset discards every segment and restarts the log from segment 1.

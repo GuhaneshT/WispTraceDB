@@ -70,9 +70,10 @@ type Bucket struct {
 //     left out if it starts before From. Align the range to the window to get
 //     complete buckets, for example
 //     Between(t.Truncate(time.Hour), t.Add(24*time.Hour).Truncate(time.Hour)).
-//   - A span is counted when it is ingested. Deleting it later does not
-//     remove its contribution, and ingesting the same span ID twice counts it
-//     twice. Cost is kept to a millionth of a dollar per span.
+//   - The last write for each (TraceID, SpanID) wins. Retries count once.
+//     Updates replace the old contribution, including its latency. Deleting
+//     removes it and reinserting counts it once again.
+//   - Cost is kept to a millionth of a dollar per span.
 //   - Buckets older than the retention window are dropped.
 //
 // Like every read, buckets reflect a span only once it is visible (see Sync).

@@ -143,14 +143,15 @@ func newFakeWAL(t *testing.T, fs *fakeFS, maxSeg uint64, cfg GroupCommitConfig) 
 
 type appendResult struct {
 	seg uint64
+	pos Position
 	err error
 }
 
-func goAppend(w *WAL, r WALRecord, onWritten func(uint64)) <-chan appendResult {
+func goAppend(w *WAL, r WALRecord, onWritten func(Position)) <-chan appendResult {
 	ch := make(chan appendResult, 1)
 	go func() {
-		seg, err := w.AppendRecordTracked(r, onWritten)
-		ch <- appendResult{seg, err}
+		pos, err := w.AppendRecordTracked(r, onWritten)
+		ch <- appendResult{pos.Segment, pos, err}
 	}()
 	return ch
 }
@@ -283,7 +284,7 @@ func TestOnWrittenRunsBeforeTheAckAndReportsTheHoldingSegment(t *testing.T) {
 
 	var registered atomic.Int64
 	var gotSeg atomic.Uint64
-	ch := goAppend(w, rec(1), func(seg uint64) { registered.Add(1); gotSeg.Store(seg) })
+	ch := goAppend(w, rec(1), func(pos Position) { registered.Add(1); gotSeg.Store(pos.Segment) })
 	<-started
 	// The fsync is still blocked, so the append has not returned, yet the
 	// record is already registered: reclamation can never miss it.
@@ -758,7 +759,7 @@ func TestWriteFailureBreaksTheWALAndNeverRegistersOrAcks(t *testing.T) {
 				t.Fatalf("first append: %v", err)
 			}
 			var registered atomic.Int64
-			_, err := w.AppendRecordTracked(rec(2), func(uint64) { registered.Add(1) })
+			_, err := w.AppendRecordTracked(rec(2), func(Position) { registered.Add(1) })
 			if !errors.Is(err, ErrWALBroken) {
 				t.Fatalf("failed write error = %v, want ErrWALBroken", err)
 			}
@@ -1096,5 +1097,157 @@ func TestTornTailRepairSyncsTheSidecarsDirectoryBeforeTruncating(t *testing.T) {
 	}
 	if calls < 2 {
 		t.Fatalf("directory synced %d time(s), want at least 2 (after sidecar, after truncate)", calls)
+	}
+}
+
+// ---- positions (rollup watermark support) -----------------------------------
+
+// A record's Position is the end of the record: its segment and the byte offset
+// just past it. Rollup state stores a Position to say which WAL prefix it covers,
+// so it must match what Replay reports for the same record exactly.
+func TestAppendPositionMatchesReplayAndFileSize(t *testing.T) {
+	w, err := CreateWAL(filepath.Join(t.TempDir(), "wal.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	var want []Position
+	var offset uint64
+	for i := 1; i <= 5; i++ {
+		var hooked Position
+		pos, err := w.AppendRecordTracked(rec(i), func(p Position) { hooked = p })
+		if err != nil {
+			t.Fatal(err)
+		}
+		offset += recSize(i)
+		if pos != (Position{Segment: 1, EndOffset: offset}) {
+			t.Fatalf("append %d position = %+v, want {1 %d}", i, pos, offset)
+		}
+		if hooked != pos {
+			t.Fatalf("append %d: hook saw %+v but the call returned %+v", i, hooked, pos)
+		}
+		want = append(want, pos)
+	}
+	if st, err := os.Stat(w.segmentPath(1)); err != nil || uint64(st.Size()) != offset {
+		t.Fatalf("segment size = %v (err %v), want %d: the last position must equal the file size", st, err, offset)
+	}
+
+	got, err := w.Replay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("replayed %d records, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].Position != want[i] {
+			t.Fatalf("replayed record %d position = %+v, want %+v", i, got[i].Position, want[i])
+		}
+	}
+}
+
+// With many concurrent writers, positions handed to the registration hook are
+// strictly increasing in hook order: that order is the ticket order, which is the
+// order the engine's ordered ingest queue consumes, and Apply skips anything at
+// or below the covered position, so any inversion would silently lose a record.
+func TestConcurrentAppendPositionsAreStrictlyIncreasingInHookOrder(t *testing.T) {
+	w, err := CreateWALWithSegmentSize(filepath.Join(t.TempDir(), "wal.log"), 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	var mu sync.Mutex
+	var order []Position
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if _, err := w.AppendRecordTracked(rec(g*100+i), func(p Position) {
+					mu.Lock()
+					order = append(order, p)
+					mu.Unlock()
+				}); err != nil {
+					t.Errorf("append: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if len(order) != 8*50 {
+		t.Fatalf("hook ran %d times, want %d", len(order), 8*50)
+	}
+	for i := 1; i < len(order); i++ {
+		if !order[i].After(order[i-1]) {
+			t.Fatalf("hook order position %d = %+v is not after %+v", i, order[i], order[i-1])
+		}
+	}
+	recs, err := w.Replay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != len(order) {
+		t.Fatalf("replayed %d records, want %d", len(recs), len(order))
+	}
+	for i := range recs {
+		if recs[i].Position != order[i] {
+			t.Fatalf("record %d: replay position %+v != hook position %+v", i, recs[i].Position, order[i])
+		}
+	}
+}
+
+// Replay's fallback trim (for a tail that open did not repair) must keep the cut
+// bytes in a sidecar, keep the size accounting right, and leave the log
+// appendable with correct positions afterwards.
+func TestReplayTrimsAnIncompleteTailIntoASidecarAndStaysAppendable(t *testing.T) {
+	w, err := CreateWAL(filepath.Join(t.TempDir(), "wal.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	appendN(t, w, 1, 2)
+	seg := w.segmentPath(w.CurrentSegment())
+
+	// A partial record appears after the last complete one, with the WAL open.
+	f, err := os.OpenFile(seg, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte{1, 2, 3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	got, err := w.Replay()
+	if err != nil {
+		t.Fatalf("Replay() error = %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("replayed %d records, want 2", len(got))
+	}
+	if m, _ := filepath.Glob(seg + ".torn-*"); len(m) != 1 {
+		t.Fatalf("sidecars = %v, want exactly one preserving the cut bytes", m)
+	}
+	if st, _ := os.Stat(seg); uint64(st.Size()) != recSize(1)+recSize(2) {
+		t.Fatalf("segment size after trim = %d, want %d", st.Size(), recSize(1)+recSize(2))
+	}
+	if w.TailRepairedBytes() < 4 {
+		t.Fatalf("TailRepairedBytes() = %d, want at least the 4 cut bytes", w.TailRepairedBytes())
+	}
+
+	pos, err := w.AppendRecordWithPosition(rec(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := recSize(1) + recSize(2) + recSize(3); pos.EndOffset != want {
+		t.Fatalf("position after trim+append = %d, want %d", pos.EndOffset, want)
+	}
+	if got := fmt.Sprint(replayedTraces(t, w)); got != "[t1 t2 t3]" {
+		t.Fatalf("records after trim+append = %s, want [t1 t2 t3]", got)
 	}
 }
