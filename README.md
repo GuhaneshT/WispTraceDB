@@ -144,9 +144,15 @@ tokens, err := db.TokensByModel(ctx, wisptrace.Last(24*time.Hour))
 rate, err := db.ErrorRate(ctx, "gpt-4", wisptrace.Last(24*time.Hour)) // 0..1; "" = all models
 ```
 
-Results come back oldest first, or newest first with `Query.NewestFirst`. Paging evaluates the whole
-range on every call, so keep the range bounded; the cost follows the number of spans in the range,
-not the page size. A span counts as failed unless its status is `ok`, `unset`, `success`, or empty.
+Results come back oldest first, or newest first with `Query.NewestFirst`. Ties use ascending trace
+ID and span ID in either direction. To continue, pass the opaque `Page.NextCursor` as `Query.Cursor`
+with the same range, filters and direction. Stop when `NextCursor` is empty.
+
+Each page resumes after the last returned key. Earlier inserts, deletes and expiry no longer shift
+the next page. Malformed cursors, old numeric offsets and changes of direction return
+`ErrInvalidCursor`. Restart with an empty cursor when upgrading from numeric offsets.
+
+A span counts as failed unless its status is `ok`, `unset`, `success`, or empty.
 See [docs/QUERIES.md](docs/QUERIES.md) for filters, paging, ordering, and deletion.
 
 ## Cost, tokens, and latency
@@ -243,7 +249,8 @@ the WAL tail, skips records already indexed, flushes the rest, and reconciles th
 - Writes are fsync-bound. Each span waits for a disk sync, batch ingestion does not combine syncs
   yet, and parallel writers do not speed things up.
 - Most aggregates scan the range you ask for. There is no time index or secondary index.
-- Paging is positional; concurrent inserts, deletes, or expiry can shift later pages.
+- Each page scans and sorts the matching range again, so keep it bounded. New spans after the
+  cursor can appear on later pages and deleted spans can disappear.
 - Rollups keep one set of metrics per retained span plus latency counts per bucket. On the first
   open of an older database, the engine reads live indexed spans to rebuild the rollups. Keep
   `segments/rollup_live_v2/` and all numbered WAL files together in backups, including the empty
@@ -302,8 +309,7 @@ Requires Go 1.23 or newer. Pure Go; no cgo.
 ## Roadmap
 
 Near term: tag `v0.1.0`, add compilable examples and `Example` tests, an OpenTelemetry Go SDK
-exporter, an OTLP handler with gzip, stable pagination and a current
-benchmark run. See [ROADMAP.md](ROADMAP.md).
+exporter, an OTLP handler with gzip and a current benchmark run. See [ROADMAP.md](ROADMAP.md).
 
 ## Contributing
 

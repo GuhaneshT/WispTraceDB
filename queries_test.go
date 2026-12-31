@@ -158,6 +158,136 @@ func TestQueryOrderAndPagingAreStable(t *testing.T) {
 	}
 }
 
+func TestQueryMutationBetweenPages(t *testing.T) {
+	for _, newest := range []bool{false, true} {
+		for _, change := range []string{"insert", "delete"} {
+			t.Run(fmt.Sprintf("newest=%t/%s", newest, change), func(t *testing.T) {
+				db, ctx := spansAt(t, 40*time.Minute, 30*time.Minute, 20*time.Minute, 10*time.Minute)
+				q := wisptrace.Query{Limit: 2, NewestFirst: newest}
+				first, err := db.Query(ctx, q)
+				if err != nil || len(first.Spans) != 2 || first.NextCursor == "" {
+					t.Fatalf("first page: %+v, %v", first, err)
+				}
+				q.Cursor = first.NextCursor
+				if change == "insert" {
+					// Insert before the first page in the requested order.
+					s := goodSpan("extra", "s")
+					if !newest {
+						s.Start = first.Spans[0].Start.Add(-time.Minute)
+					}
+					if err := db.Ingest(ctx, s); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					// The boundary itself need no longer exist.
+					last := first.Spans[1]
+					if err := db.DeleteSpan(ctx, last.TraceID, last.SpanID); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := []string{"t2", "t3"}
+				if newest {
+					want = []string{"t1", "t0"}
+				}
+				page, err := db.Query(ctx, q)
+				if err != nil || len(page.Spans) != 2 || page.NextCursor != "" ||
+					page.Spans[0].TraceID != want[0] || page.Spans[1].TraceID != want[1] {
+					t.Fatalf("second page: %+v, %v, want %v and no cursor", page, err, want)
+				}
+			})
+		}
+	}
+}
+
+func TestQueryCursorTies(t *testing.T) {
+	db, ctx := open(t, wisptrace.WithReadYourWrites()), context.Background()
+	start := time.Now().Add(-time.Minute)
+	for _, s := range []wisptrace.Span{goodSpan("b", "a"), goodSpan("a", "z"), goodSpan("a", "a")} {
+		s.Start = start
+		if err := db.Ingest(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, newest := range []bool{false, true} {
+		q := wisptrace.Query{Limit: 1, NewestFirst: newest}
+		for _, want := range []string{"a/a", "a/z", "b/a"} {
+			page, err := db.Query(ctx, q)
+			if err != nil || len(page.Spans) != 1 || page.Spans[0].TraceID+"/"+page.Spans[0].SpanID != want {
+				t.Fatalf("newest=%t: got %+v, %v, want %s", newest, page, err, want)
+			}
+			q.Cursor = page.NextCursor
+		}
+		if q.Cursor != "" {
+			t.Fatalf("unexpected final cursor %q", q.Cursor)
+		}
+	}
+}
+
+func TestQueryCursorReadsCurrentSpans(t *testing.T) {
+	db, ctx := open(t, wisptrace.WithReadYourWrites()), context.Background()
+	start := time.Now().Add(-time.Minute)
+	insert := func(id string, delta time.Duration) {
+		t.Helper()
+		s := goodSpan("t", id)
+		s.Start = start.Add(delta)
+		if err := db.Ingest(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("z", 0)
+	insert("b", 2*time.Nanosecond)
+	first, err := db.Query(ctx, wisptrace.Query{Limit: 1})
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("first page: %+v, %v", first, err)
+	}
+	q := wisptrace.Query{Cursor: first.NextCursor}
+	insert("a", time.Nanosecond)
+	page, err := db.Query(ctx, q)
+	if err != nil || len(page.Spans) != 2 || page.Spans[0].SpanID != "a" || page.Spans[1].SpanID != "b" || page.NextCursor != "" {
+		t.Fatalf("after insert: %+v, %v", page, err)
+	}
+	if err := db.DeleteTrace(ctx, "t"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	page, err = db.Query(ctx, q)
+	if err != nil || len(page.Spans) != 0 || page.NextCursor != "" {
+		t.Fatalf("after delete: %+v, %v", page, err)
+	}
+}
+
+func TestQueryInvalidCursor(t *testing.T) {
+	db, ctx := spansAt(t, 2*time.Minute, time.Minute)
+	first, err := db.Query(ctx, wisptrace.Query{Limit: 1})
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("first page: %+v, %v", first, err)
+	}
+	damaged := []byte(first.NextCursor)
+	i := len(damaged) / 2
+	if damaged[i] == 'A' {
+		damaged[i] = 'B'
+	} else {
+		damaged[i] = 'A'
+	}
+	for _, q := range []wisptrace.Query{
+		{Cursor: "1"},
+		{Cursor: string(damaged)},
+		{Cursor: first.NextCursor[:i]},
+		{Cursor: first.NextCursor + "\n"},
+		{Cursor: first.NextCursor + "x"},
+		{Cursor: first.NextCursor, NewestFirst: true},
+	} {
+		if _, err := db.Query(ctx, q); !errors.Is(err, wisptrace.ErrInvalidCursor) {
+			t.Errorf("cursor %q, newest=%t: got %v, want ErrInvalidCursor", q.Cursor, q.NewestFirst, err)
+		}
+	}
+}
+
 func TestTraceSpansComeBackInStartOrder(t *testing.T) {
 	db, ctx := open(t, wisptrace.WithReadYourWrites()), context.Background()
 	base := time.Now().Add(-time.Minute)

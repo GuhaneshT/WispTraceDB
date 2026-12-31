@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -52,7 +51,8 @@ type Query struct {
 
 	// Limit is the page size (default 100, at most 1000).
 	Limit int
-	// Cursor continues from a previous Page.NextCursor.
+	// Cursor continues from a previous Page.NextCursor for the same query.
+	// Leave it empty for the first page.
 	Cursor string
 }
 
@@ -77,76 +77,43 @@ func clampLimit(n int) int {
 	return n
 }
 
-// matching returns every span matching q, ordered by start time (then trace
-// and span id, so the order is total and repeatable).
-func (db *DB) matching(q Query) ([]Span, error) {
+func (q Query) filter() engine.RangeFilter {
 	start, end := q.Range.bounds()
-	ps, err := db.eng.RangeQuery(engine.RangeFilter{
-		StartTS: start, EndTS: end,
+	return engine.RangeFilter{
+		StartTS: start, EndTS: end, NewestFirst: q.NewestFirst,
 		AgentID: q.Agent, Model: q.Model, ToolName: q.Tool, Team: q.Team, Status: string(q.Status),
-	})
+	}
+}
+
+// matching returns every span matching q in query order.
+func (db *DB) matching(q Query) ([]Span, error) {
+	ps, err := db.eng.RangeQuery(q.filter())
 	if err != nil {
 		return nil, err
 	}
-	spans := fromPayloads(ps)
-	sortSpans(spans, q.NewestFirst)
-	return spans, nil
+	engine.SortSpans(ps, q.NewestFirst)
+	return fromPayloads(ps), nil
 }
 
-func sortSpans(spans []Span, newestFirst bool) {
-	sort.Slice(spans, func(i, j int) bool {
-		a, b := spans[i], spans[j]
-		if !a.Start.Equal(b.Start) {
-			if newestFirst {
-				return a.Start.After(b.Start)
-			}
-			return a.Start.Before(b.Start)
-		}
-		if a.TraceID != b.TraceID {
-			return a.TraceID < b.TraceID
-		}
-		return a.SpanID < b.SpanID
-	})
-}
-
-// Query returns one page of spans matching q in a fixed order (see
-// Query.NewestFirst).
+// Query returns one page of spans ordered by start time, then ascending trace
+// ID and span ID. NewestFirst reverses only the time order.
 //
-// The cost of a call grows with the number of spans in q.Range, not with the
-// page size: every call evaluates the whole range, then returns one page of
-// it. Use a bounded Range. Cursors are positions in that ordering, so they
-// stay valid while new spans arrive after the current position (oldest-first
-// order), but a span inserted or deleted earlier in the ordering, or removed
-// by retention, can shift later pages by one.
+// Pass Page.NextCursor back as q.Cursor to resume strictly after the last
+// returned key, even if that span has been deleted or expired. Each page
+// reflects current data, so new spans after the key can appear on later pages.
+// Malformed cursors, old numeric offsets and cursors from the opposite
+// direction return ErrInvalidCursor.
+//
+// Each call evaluates and sorts the whole matching range. Use a bounded Range.
 func (db *DB) Query(ctx context.Context, q Query) (Page, error) {
 	if err := db.check(ctx); err != nil {
 		return Page{}, err
 	}
-	offset := 0
-	if q.Cursor != "" {
-		n, err := strconv.Atoi(q.Cursor)
-		if err != nil || n < 0 {
-			return Page{}, ErrInvalidCursor
-		}
-		offset = n
-	}
-	spans, err := db.matching(q)
-	if err != nil {
+	ps, next, err := db.eng.QueryWithCursor(q.filter(), clampLimit(q.Limit), q.Cursor)
+	if err != nil || len(ps) == 0 {
 		return Page{}, err
 	}
-	limit := clampLimit(q.Limit)
-	if offset >= len(spans) {
-		return Page{}, nil
-	}
-	end := offset + limit
-	page := Page{}
-	if end < len(spans) {
-		page.NextCursor = strconv.Itoa(end)
-	} else {
-		end = len(spans)
-	}
-	page.Spans = spans[offset:end]
-	return page, nil
+	return Page{Spans: fromPayloads(ps), NextCursor: next}, nil
 }
 
 // Traces returns the distinct trace ids that have at least one span matching

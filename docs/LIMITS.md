@@ -44,10 +44,9 @@ same `(trace ID, span ID)` twice replaces the first; the last write wins.
 - **Most aggregates scan the requested range** (`Costs`, `TokensByModel`, `ErrorRate`, `Top*`,
   `Distinct`). Their cost grows with the number of spans in the range. There is no time index or
   secondary index.
-- **Paging is positional.** A cursor is a position in a fixed order. New spans arriving after it do
-  not disturb later pages, but a span inserted, deleted, or expired earlier in the order shifts
-  later pages by one. A client can see a span twice or miss one. Use a bounded range and fetch pages
-  promptly.
+- **Each page reads current data.** The cursor resumes after the last returned key. Earlier
+  changes cannot shift that boundary. Later pages can include newly inserted spans after the key
+  and omit spans deleted or expired since the previous call.
 - **`Aggregates` is model-only by design.** There are no per-team, per-agent, or per-tool buckets.
 - **Rollup memory grows with the retained live spans.** Replacing or deleting a span needs its
   previous metrics. Each bucket also tracks how many spans share each latency.

@@ -44,10 +44,14 @@ order is total and repeatable. `NewestFirst` reverses the time order.
 `Query` evaluates the whole range on every call, then returns one page of it. The cost follows the
 number of spans in the range, not the page size, so keep the range bounded.
 
-**Paging is positional.** A cursor is a position in the fixed ordering. Spans inserted after the
-current position do not disturb later pages. A span inserted, deleted, or expired *earlier* in the
-ordering shifts later pages by one, so a client can see a span twice or miss one. Use a bounded range
-and fetch pages promptly.
+**Keyset pagination.** Pass the opaque `Page.NextCursor` as `Query.Cursor` with the same range,
+filters and direction. An empty `NextCursor` marks the last page. The next page starts strictly
+after the last returned (start time, trace ID, span ID), even if that span has expired or been
+deleted. Inserting a span before that key cannot repeat a result. Each call reads current data,
+so a new span after the key can appear on a later page.
+
+Malformed cursors, old numeric offsets and cursors from the opposite direction return
+`ErrInvalidCursor`. To start over, clear `Query.Cursor`.
 
 ## What counts as a failure
 
@@ -149,7 +153,7 @@ All are checked with `errors.Is`:
 |---|---|
 | `ErrNotFound` | The span or trace does not exist, or was deleted |
 | `ErrInvalidSpan` | A span failed validation (details in `*ValidationError`) |
-| `ErrInvalidCursor` | `Query.Cursor` did not come from a `Page` |
+| `ErrInvalidCursor` | Malformed cursor, legacy offset or mismatched sort direction |
 | `ErrInvalidOTLP` | The OTLP request was not valid OTLP/JSON; nothing was stored |
 | `ErrTooLarge` | The OTLP request exceeded `MaxOTLPBytes` (16 MiB) |
 | `ErrUnsupportedWindow` | `Aggregates` got a window other than the four constants |
