@@ -27,7 +27,7 @@ func WithFlushThreshold(spans int) Option { return func(o *options) { o.flushSpa
 // Zero keeps the default; a negative value disables the cache.
 func WithSegmentCacheSize(n int) Option { return func(o *options) { o.cacheSize = n } }
 
-// WithReadYourWrites makes Ingest and IngestBatch wait until the span is
-// visible to reads before returning. It serialises concurrent writers, so it
-// is off by default; see Sync.
+// WithReadYourWrites makes Ingest, IngestBatch, DeleteSpan and DeleteTrace wait
+// until the write is visible to reads before returning. It serialises concurrent
+// writers, so it is off by default; see Sync.
 func WithReadYourWrites() Option { return func(o *options) { o.readYourWrite = true } }

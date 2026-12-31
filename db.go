@@ -200,7 +200,13 @@ func (db *DB) DeleteSpan(ctx context.Context, traceID, spanID string) error {
 	if traceID == "" || spanID == "" {
 		return &ValidationError{Field: "TraceID/SpanID", Reason: "must not be empty"}
 	}
-	return db.eng.DeleteSpan(traceID, spanID)
+	if err := db.eng.DeleteSpan(traceID, spanID); err != nil {
+		return err
+	}
+	if db.ryw {
+		return db.Sync(ctx)
+	}
+	return nil
 }
 
 // DeleteTrace durably deletes every span of a trace. An absent trace is a no-op.
@@ -211,7 +217,13 @@ func (db *DB) DeleteTrace(ctx context.Context, traceID string) error {
 	if traceID == "" {
 		return &ValidationError{Field: "TraceID", Reason: "must not be empty"}
 	}
-	return db.eng.DeleteTrace(traceID)
+	if err := db.eng.DeleteTrace(traceID); err != nil {
+		return err
+	}
+	if db.ryw {
+		return db.Sync(ctx)
+	}
+	return nil
 }
 
 // Report is the outcome of Check.
