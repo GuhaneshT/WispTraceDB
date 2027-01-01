@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -398,6 +399,20 @@ func TestExplicitRotateIsNotStarvedByContinuousAppenders(t *testing.T) {
 			}
 		}()
 	}
+	// Rotations are prioritised over appenders, so on a coarse scheduler they can
+	// all finish before any appender goroutine has run. Start rotating only once
+	// appends are demonstrably in flight, or the test measures scheduling luck.
+	waitForAppends := func(atLeast int64, what string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for appended.Load() < atLeast {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: only %d appends completed", what, appended.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitForAppends(1, "before rotating")
 	for i := 0; i < 10; i++ {
 		done := make(chan error, 1)
 		go func() { _, err := w.Rotate(); done <- err }()
@@ -410,14 +425,13 @@ func TestExplicitRotateIsNotStarvedByContinuousAppenders(t *testing.T) {
 			t.Fatal("Rotate() starved by continuous appenders")
 		}
 	}
+	// Appenders must still make progress after the rotations (no lock-out).
+	waitForAppends(appended.Load()+1, "after rotating")
 	stop.Store(true)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
 		t.Fatalf("appender error: %v", err)
-	}
-	if appended.Load() == 0 {
-		t.Fatal("no appends completed")
 	}
 }
 
@@ -1249,5 +1263,164 @@ func TestReplayTrimsAnIncompleteTailIntoASidecarAndStaysAppendable(t *testing.T)
 	}
 	if got := fmt.Sprint(replayedTraces(t, w)); got != "[t1 t2 t3]" {
 		t.Fatalf("records after trim+append = %s, want [t1 t2 t3]", got)
+	}
+}
+
+// ---- watermark edge cases ---------------------------------------------------
+
+// The gap rule as a pure function, so every shape is testable without touching
+// the filesystem (deleting an open file is not possible on Windows).
+func TestCheckSegmentGapShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ids     []uint64
+		mark    uint64
+		wantErr bool
+	}{
+		{"no watermark, no segments", nil, 0, false},
+		{"no watermark, contiguous", []uint64{1, 2, 3}, 0, false},
+		{"no watermark, gap in the middle", []uint64{1, 3}, 0, true},
+		{"watermark, first segment right above it", []uint64{5, 6}, 4, false},
+		{"watermark, gap just above it", []uint64{6, 7}, 4, true},
+		{"watermark, gap in the middle", []uint64{5, 7}, 4, true},
+		{"watermark and NO segment above it", nil, 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSegmentGap(tc.ids, tc.mark)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("checkSegmentGap(%v, %d) = %v, wantErr %v", tc.ids, tc.mark, err, tc.wantErr)
+			}
+			if err != nil && !errors.Is(err, ErrWALGap) {
+				t.Fatalf("error %v does not match ErrWALGap", err)
+			}
+		})
+	}
+}
+
+// Every segment above the watermark is gone. Replay must fail closed, not return
+// an empty log as if nothing had ever been acknowledged. (Unlinks an open file,
+// so Linux/macOS only.)
+func TestReplayFailsClosedWhenNoSegmentAboveTheWatermarkSurvives(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cannot unlink the open active segment on Windows; covered by TestCheckSegmentGapShapes")
+	}
+	w := sealedWAL(t, 3)
+	if err := w.RemoveSegmentsUpTo(3); err != nil { // watermark 3; segment 4 is the active one
+		t.Fatal(err)
+	}
+	if err := os.Remove(w.segmentPath(4)); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := w.Replay()
+	if !errors.Is(err, ErrWALGap) {
+		t.Fatalf("Replay() = %d records, error %v; want ErrWALGap: nothing above watermark 3 survives", len(recs), err)
+	}
+}
+
+// If the only segments left are at or below the watermark, opening must not pick
+// one of them as the active WAL: new acknowledged writes would go into a segment
+// that every future Replay ignores.
+func TestOpenRefusesToReuseASegmentAtOrBelowTheWatermark(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wal.log")
+	w, err := CreateWAL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		appendN(t, w, i, i)
+		if _, err := w.Rotate(); err != nil {
+			t.Fatal(err)
+		}
+	} // segments 1-3 sealed, 4 active
+	stale := w.segmentPath(3)
+	w.remove = func(p string) error { // the unlink of 3 does not persist
+		if p == stale {
+			return errors.New("file in use")
+		}
+		return os.Remove(p)
+	}
+	if err := w.RemoveSegmentsUpTo(3); err == nil {
+		t.Fatal("expected the failed unlink to be reported")
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Segment 4 (the active one) is lost; only stale segment 3 remains.
+	if err := os.Remove(filepath.Join(dir, "wal_000004.log")); err != nil {
+		t.Fatal(err)
+	}
+
+	re, err := CreateWAL(path)
+	if err == nil {
+		// Show the harm if it is allowed: an acknowledged write that replay drops.
+		_, aerr := re.AppendRecordWithSeg(rec(9))
+		got, _ := re.Replay()
+		_ = re.Close()
+		t.Fatalf("CreateWAL() succeeded (append err %v) with only segments at or below the watermark left; the write is replayed as %d records", aerr, len(got))
+	}
+	if !errors.Is(err, ErrWALGap) {
+		t.Fatalf("CreateWAL() error = %v, want ErrWALGap", err)
+	}
+}
+
+func TestOpenRefusesWhenTheWatermarkExistsButNoSegmentDoes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wal.log")
+	w, err := CreateWAL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		appendN(t, w, i, i)
+		if _, err := w.Rotate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.RemoveSegmentsUpTo(2); err != nil { // watermark 2, active segment 3
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "wal_000003.log")); err != nil {
+		t.Fatal(err)
+	}
+	if re, err := CreateWAL(path); err == nil {
+		_ = re.Close()
+		t.Fatal("CreateWAL() succeeded with a watermark and no segments: it would start a log at segment 1, which replay ignores")
+	} else if !errors.Is(err, ErrWALGap) {
+		t.Fatalf("CreateWAL() error = %v, want ErrWALGap", err)
+	}
+}
+
+// A healthy reopen after a sweep must still work (guards against over-refusing).
+func TestOpenAfterASweepStillWorks(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wal.log")
+	w, err := CreateWAL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		appendN(t, w, i, i)
+		if _, err := w.Rotate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendN(t, w, 3, 3)
+	if err := w.RemoveSegmentsUpTo(2); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	re, err := CreateWAL(path)
+	if err != nil {
+		t.Fatalf("reopen after a sweep: %v", err)
+	}
+	t.Cleanup(func() { _ = re.Close() })
+	if got := fmt.Sprint(replayedTraces(t, re)); got != "[t3]" {
+		t.Fatalf("replay after reopen = %s, want [t3]", got)
 	}
 }

@@ -432,6 +432,19 @@ func createWAL(path string, maxSegmentSize uint64, cfg GroupCommitConfig, open o
 		}
 	}
 
+	// Segments at or below the reclamation watermark are stale: Replay ignores
+	// them. Never adopt one as the active segment, or every write acknowledged
+	// into it would be dropped by the next recovery. If nothing above the
+	// watermark survives, refuse to open rather than start a fresh log.
+	mark, err := w.readWatermark()
+	if err != nil {
+		return nil, err
+	}
+	if mark > 0 && (len(ids) == 0 || ids[len(ids)-1] <= mark) {
+		return nil, fmt.Errorf("%w: no segment above the reclamation watermark %d survives (on disk: %v); refusing to open a log whose writes replay would ignore",
+			ErrWALGap, mark, ids)
+	}
+
 	next := uint64(1)
 	if len(ids) > 0 {
 		next = ids[len(ids)-1]
@@ -1014,6 +1027,34 @@ func (w *WAL) InjectFailure(cause error) {
 	w.setBrokenLocked(cause)
 }
 
+// checkSegmentGap validates the segments above the reclamation watermark (ids is
+// ascending and holds only ids > mark). Anything other than an unbroken run that
+// starts at mark+1 means acknowledged records may be missing, so it fails closed.
+//
+// With a watermark set and NO segment above it that is also a gap: the active
+// segment is never reclaimed (RemoveSegmentsUpTo skips it), so a healthy log
+// always has at least one. Returning an empty log here would silently discard
+// whatever the lost segment(s) held.
+func checkSegmentGap(ids []uint64, mark uint64) error {
+	for i := 1; i < len(ids); i++ {
+		if ids[i] != ids[i-1]+1 {
+			return fmt.Errorf("%w: segments %d..%d are missing between %d and %d (reclamation watermark %d); acknowledged records may have been lost",
+				ErrWALGap, ids[i-1]+1, ids[i]-1, ids[i-1], ids[i], mark)
+		}
+	}
+	if mark > 0 {
+		if len(ids) == 0 {
+			return fmt.Errorf("%w: no segment above the reclamation watermark %d survives; acknowledged records may have been lost",
+				ErrWALGap, mark)
+		}
+		if ids[0] != mark+1 {
+			return fmt.Errorf("%w: segments %d..%d are missing just above the reclamation watermark %d; acknowledged records may have been lost",
+				ErrWALGap, mark+1, ids[0]-1, mark)
+		}
+	}
+	return nil
+}
+
 // Replay reads every segment in order after a restart or crash. A partial
 // append is removed before another record can be written after it.
 func (w *WAL) Replay() ([]WALRecord, error) {
@@ -1059,15 +1100,8 @@ func (w *WAL) Replay() ([]WALRecord, error) {
 		}
 	}
 	ids = live
-	for i := 1; i < len(ids); i++ {
-		if ids[i] != ids[i-1]+1 {
-			return nil, fmt.Errorf("%w: segments %d..%d are missing between %d and %d (reclamation watermark %d); acknowledged records may have been lost",
-				ErrWALGap, ids[i-1]+1, ids[i]-1, ids[i-1], ids[i], mark)
-		}
-	}
-	if mark > 0 && len(ids) > 0 && ids[0] != mark+1 {
-		return nil, fmt.Errorf("%w: segments %d..%d are missing just above the reclamation watermark %d; acknowledged records may have been lost",
-			ErrWALGap, mark+1, ids[0]-1, mark)
+	if err := checkSegmentGap(ids, mark); err != nil {
+		return nil, err
 	}
 
 	var records []WALRecord
