@@ -106,9 +106,24 @@ type WispTrace struct {
 	bgWg   sync.WaitGroup
 
 	// Hotpath ingestion
-	ingestChan chan pendingSpan
-	ingestWg   sync.WaitGroup
-	ingestWgMu sync.Mutex // serializes ingestWg.Add against ingestWg.Wait — see WaitForIngest
+	//
+	// Spans reach the session buffer through orderQ, NOT a channel: the queue is
+	// appended to by the WAL's registration hook, under the WAL mutex, in exactly
+	// WAL (ticket) order, and the ingest loop consumes it strictly in that order
+	// (an entry is processed only once its append is acknowledged or failed). So
+	// ingest order == WAL order == recovery order for every key, which a channel
+	// fed by the caller after the append could not guarantee: two overlapping
+	// writes to one key could be delivered in the opposite order to the one the
+	// WAL recorded, and recovery would then disagree with the live state.
+	// ingestSlots bounds in-flight inserts (the old channel's capacity), counting
+	// callers still inside the WAL as well as queued entries.
+	orderMu     sync.Mutex // leaf lock: never held while calling the WAL
+	orderQ      []*ingestEntry
+	orderWake   chan struct{}
+	ingestSlots chan struct{}
+	ingestWg    sync.WaitGroup
+	ingestWgMu  sync.Mutex // serializes ingestWg.Add against ingestWg.Wait — see WaitForIngest
+	closing     bool       // set by Close under ingestWgMu: no new insert may be admitted
 
 	// Session buffering
 	sessionMu        sync.Mutex
@@ -245,7 +260,8 @@ func CreateWispTraceWithConfig(config WispTraceConfig) (*WispTrace, error) {
 		rollups:       rollup.NewRollupManager(),
 		ctx:           ctx,
 		cancel:        cancel,
-		ingestChan:    make(chan pendingSpan, 10000), // Buffer for bursty ingest
+		orderWake:     make(chan struct{}, 1),
+		ingestSlots:   make(chan struct{}, 10000), // Buffer for bursty ingest
 		sessionBuffer: make(map[string]*traceState),
 		walPending:    make(map[uint64]int),
 	}
@@ -402,6 +418,19 @@ func (w *WispTrace) recover() error {
 	// reclaimed the rotated tail would lose the remaining replayed spans if
 	// this recovery itself crashed partway.
 	w.recovering = true
+
+	// The WAL can hold several records for one key (an update, or a delete
+	// followed by a re-insert) whose flush already committed but whose WAL
+	// segment was not yet reclaimed. The already-indexed check below compares a
+	// record to what the index holds NOW, which is the key's LAST committed
+	// version. Applied to every record, it would replay an older version (index
+	// holds a different one, so "not indexed") and then skip the newest (index
+	// holds exactly it), and the flush would overwrite the newer version with the
+	// older one, or let an old tombstone erase a re-inserted span. Only a key's
+	// last WAL record is authoritative (see `last` above), and a flush collapses a
+	// batch to that last write anyway, so earlier records for the same key are
+	// not buffered. Their rollup contribution is NOT lost: restoreRollups already
+	// applied every record, idempotently and by WAL position, before this loop.
 	for i, record := range records {
 		if last[[2]string{record.Span.TraceID, record.Span.SpanID}] != i {
 			continue
@@ -552,61 +581,177 @@ func segmentSetEqual(a, b []uint64) bool {
 	return true
 }
 
-func (w *WispTrace) InsertSpan(span wal.SpanPayload) error {
-	// Enqueue in WAL order so a rollup watermark always covers a complete
-	// prefix. The consumer and WAL reclamation never need ingestWgMu.
-	w.ingestWgMu.Lock()
-	defer w.ingestWgMu.Unlock()
+// ingestEntry is one in-flight insert, queued in WAL order. Its flags are
+// guarded by orderMu.
+type ingestEntry struct {
+	ps     pendingSpan
+	queued bool // the WAL hook ran: the entry is in orderQ
+	acked  bool // the append returned success: the ingest loop may process it
+	failed bool // the append failed after the hook ran: the loop must discard it
+}
 
-	// 1. Durability: the append is fsynced by the WAL, and the record is
-	//    registered as not-yet-durable in the same critical section.
-	pos, err := w.appendTracked(span)
+func (w *WispTrace) InsertSpan(span wal.SpanPayload) error {
+	entry, err := w.beginInsert(span)
+	return w.finishInsert(entry, err)
+}
+
+// beginInsert admits the insert and performs the durable append. It is split
+// from finishInsert only so a test can hold an insert between "its record is in
+// the WAL, in order" and "it is acknowledged".
+//
+// Ingest order must equal WAL order, because rollup state (rollup.Apply) records
+// the WAL position it covers and silently skips anything at or below it. The WAL
+// registration hook queues the entry in ticket order and the ingest loop consumes
+// that queue strictly in order, so the append itself does NOT need to run under
+// ingestWgMu: holding a lock across the append would serialise every writer's
+// fsync and defeat group commit. ingestWgMu is held only to admit the insert.
+func (w *WispTrace) beginInsert(span wal.SpanPayload) (*ingestEntry, error) {
+	// Admission: bounds in-flight inserts (and so the encoded buffers of callers
+	// parked inside the WAL), as the old channel capacity bounded the queue.
+	select {
+	case w.ingestSlots <- struct{}{}:
+	case <-w.ctx.Done():
+		return nil, fmt.Errorf("db closed")
+	}
+
+	// ingestWgMu guards against the sync.WaitGroup "Add concurrently with Wait"
+	// misuse: see WaitForIngest for the other half of this.
+	w.ingestWgMu.Lock()
+	if w.closing {
+		w.ingestWgMu.Unlock()
+		<-w.ingestSlots
+		return nil, fmt.Errorf("db closed")
+	}
+	w.ingestWg.Add(1)
+	w.ingestWgMu.Unlock()
+
+	// Durability: the append is fsynced by the WAL; in the same critical section
+	// the record is registered as not-yet-durable and queued in WAL order.
+	entry := &ingestEntry{ps: pendingSpan{span: span}}
+	_, err := w.appendOrdered(entry)
+	return entry, err
+}
+
+// finishInsert acknowledges (or fails) an insert begun with beginInsert and
+// wakes the ingest loop.
+func (w *WispTrace) finishInsert(entry *ingestEntry, err error) error {
+	if entry == nil { // never admitted
+		return err
+	}
+	w.orderMu.Lock()
+	queued := entry.queued
+	if err != nil {
+		entry.failed = true
+	} else {
+		entry.acked = true
+	}
+	w.orderMu.Unlock()
+
+	if queued {
+		w.wakeIngest() // the ingest loop releases the slot and the wait-group count
+	} else {
+		// The record never reached the queue (the write failed), so nothing
+		// else will release what beginInsert took.
+		w.ingestWg.Done()
+		<-w.ingestSlots
+	}
 	if err != nil {
 		return fmt.Errorf("wal append: %w", err)
 	}
-
-	// 2. Offload to background loops for derived state updates. ingestWgMu
-	// guards against the sync.WaitGroup "Add concurrently with Wait" misuse:
-	// see WaitForIngest for the other half of this.
-	w.ingestWg.Add(1)
-
-	select {
-	case w.ingestChan <- pendingSpan{span: span, pos: pos}:
-	case <-w.ctx.Done():
-		w.ingestWg.Done()
-		return fmt.Errorf("db closed")
-	}
-
 	return nil
+}
+
+func (w *WispTrace) wakeIngest() {
+	select {
+	case w.orderWake <- struct{}{}:
+	default: // a wake-up is already pending
+	}
+}
+
+// appendOrdered is appendTracked plus queueing the entry in WAL order. The hook
+// runs under the WAL mutex, so queue order is ticket order. Lock order: WAL
+// mutex, then walPendingMu or orderMu (each a leaf).
+func (w *WispTrace) appendOrdered(entry *ingestEntry) (wal.Position, error) {
+	return w.wal.AppendRecordTracked(wal.WALRecord{Span: entry.ps.span}, func(pos wal.Position) {
+		w.walPendingMu.Lock()
+		w.walPending[pos.Segment]++
+		w.walPendingMu.Unlock()
+
+		w.orderMu.Lock()
+		entry.ps.pos = pos
+		entry.queued = true
+		w.orderQ = append(w.orderQ, entry)
+		w.orderMu.Unlock()
+	})
+}
+
+// popReadyIngest returns the head of the queue if its append has resolved, else
+// nil. Never skipping ahead of an unresolved head is what keeps ingest order
+// equal to WAL order.
+func (w *WispTrace) popReadyIngest() *ingestEntry {
+	w.orderMu.Lock()
+	defer w.orderMu.Unlock()
+	if len(w.orderQ) == 0 {
+		return nil
+	}
+	head := w.orderQ[0]
+	if !head.acked && !head.failed {
+		return nil
+	}
+	w.orderQ[0] = nil
+	w.orderQ = w.orderQ[1:]
+	if len(w.orderQ) == 0 {
+		w.orderQ = nil
+	}
+	return head
 }
 
 // appendTracked fsyncs a span's WAL record and marks the segment that received
 // it as holding a record which is not yet durable anywhere else.
 //
-// The lock is deliberately held across the append, not just around the
-// bookkeeping that follows it. Registering afterwards leaves a window — append
-// returns, record fsynced, span acknowledged to the caller, registration not
-// yet done — in which a concurrent flush sees a pending set that omits this
-// record, concludes the segment can be deleted, and deletes the only other
-// durable copy of an acknowledged span. That is the failure the fault-injection
-// harness reports, and it needs no bad luck beyond a flush running in that
-// window.
+// Registration must happen before the span can be acknowledged. Registering
+// after the append returns leaves a window — record fsynced, span acknowledged
+// to the caller, registration not yet done — in which a concurrent flush sees a
+// pending set that omits this record, concludes the segment can be deleted, and
+// deletes the only other durable copy of an acknowledged span. That is the
+// failure the fault-injection harness reports.
 //
-// The cost is that record encoding (which wal.AppendRecordWithSeg deliberately
-// does outside its own lock) is no longer concurrent. Appends themselves were
-// already serialised by the WAL — write plus fsync under one lock — so the
-// fsync, which is what the benchmark actually measures, is unaffected. A future
-// group-commit append should register its whole batch under a single hold, which
-// keeps the same ordering guarantee while amortising the fsync.
+// This used to be closed by holding walPendingMu across the whole append,
+// fsync included, which made every writer queue behind one fsync at a time and
+// left the WAL's group commit nothing to batch. It is now closed by ordering
+// instead: the WAL calls the hook under its own mutex right after the record is
+// written and before the writer waits for the covering fsync, so the record is
+// registered before it can ever be acknowledged. If the append fails the hook
+// is not called (or the WAL is broken and reclamation is refused), so there is
+// nothing to roll back.
+//
+// Lock order: the WAL mutex is held when the hook takes walPendingMu. So
+// nothing may call into the WAL while holding walPendingMu (see
+// releaseWALPending).
+//
+// It returns the record's end Position (segment and offset), the same value the
+// ordered path stores in pendingSpan.pos.
 func (w *WispTrace) appendTracked(span wal.SpanPayload) (wal.Position, error) {
-	w.walPendingMu.Lock()
-	defer w.walPendingMu.Unlock()
-
-	pos, err := w.wal.AppendRecordWithPosition(wal.WALRecord{Span: span})
-	if err == nil {
+	return w.wal.AppendRecordTracked(wal.WALRecord{Span: span}, func(pos wal.Position) {
+		w.walPendingMu.Lock()
 		w.walPending[pos.Segment]++
-	}
-	return pos, err
+		w.walPendingMu.Unlock()
+	})
+}
+
+// WALHealth returns nil while the write-ahead log is healthy, and an error
+// matching wal.ErrWALBroken once a write or fsync failure made it terminal.
+// A broken WAL needs a restart; its files are preserved and replayed on open.
+func (w *WispTrace) WALHealth() error {
+	return w.wal.Err()
+}
+
+// WALTailRepairedBytes reports how many bytes of an incomplete final WAL record
+// were cut off when this database was opened (0 means the tail was clean). The
+// removed bytes are preserved in a ".torn-*" sidecar next to the WAL segment.
+// Spans whose records were torn were never acknowledged.
+func (w *WispTrace) WALTailRepairedBytes() int64 {
+	return w.wal.TailRepairedBytes()
 }
 
 func (w *WispTrace) ingestLoop() {
@@ -615,9 +760,20 @@ func (w *WispTrace) ingestLoop() {
 		select {
 		case <-w.ctx.Done():
 			return
-		case ps := <-w.ingestChan:
-			w.processSpan(ps)
+		case <-w.orderWake:
+		}
+		// Drain everything resolvable. A wake-up that arrives while draining
+		// leaves a token in orderWake, so nothing is missed.
+		for {
+			entry := w.popReadyIngest()
+			if entry == nil {
+				break
+			}
+			if !entry.failed { // read after pop: set under orderMu before the pop
+				w.processSpan(entry.ps)
+			}
 			w.ingestWg.Done()
+			<-w.ingestSlots
 		}
 	}
 }
@@ -646,6 +802,12 @@ func (w *WispTrace) WaitForIngest() *WispTrace {
 func (w *WispTrace) processSpan(ps pendingSpan) {
 	span := ps.span
 
+	// Feed Rollups. Apply is keyed per span and idempotent by WAL position: a retry,
+	// an overwrite, a delete and a WAL replay each leave exactly one contribution
+	// per live span, and a tombstone removes the previous one. It relies on spans
+	// arriving here in WAL order, which the ordered ingest queue guarantees (a
+	// record at or below the covered position is skipped as already applied). During
+	// recovery restoreRollups has already applied the replayed records.
 	if !w.recovering {
 		w.rollups.Apply(segment.CompositeKey(span.TraceID, span.SpanID), span, ps.pos)
 	}
@@ -686,13 +848,19 @@ func (w *WispTrace) segmentFlushLoop() {
 }
 
 func (w *WispTrace) flushExpiredSessions() {
-	w.flushMu.Lock()
-	defer w.flushMu.Unlock()
-
 	now := time.Now().UnixNano()
 	timeoutNs := w.config.SessionTimeout.Nanoseconds()
 
 	var toFlush []pendingSpan
+
+	// flushMu is taken BEFORE the snapshot, not inside writeSegmentBatch. With
+	// the snapshot outside it, two concurrent flushes could snapshot in one
+	// order and commit in the other: a key's older write (snapshotted first)
+	// committed after its newer one would leave the index on the stale version,
+	// with the WAL saying otherwise. Holding it across snapshot and commit makes
+	// batches commit in snapshot order. Lock order: flushMu, then sessionMu.
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
 
 	w.sessionMu.Lock()
 	for traceID, state := range w.sessionBuffer {
@@ -710,12 +878,12 @@ func (w *WispTrace) flushExpiredSessions() {
 }
 
 func (w *WispTrace) flushAllSessions() error {
-	// Serialise the drain as well as the write so a later batch cannot
-	// commit ahead of an earlier batch for the same key.
+	var toFlush []pendingSpan
+	// Serialise the drain as well as the write so a later batch cannot commit
+	// ahead of an earlier batch for the same key: flushMu is taken before the
+	// snapshot (see flushExpiredSessions).
 	w.flushMu.Lock()
 	defer w.flushMu.Unlock()
-
-	var toFlush []pendingSpan
 	w.sessionMu.Lock()
 	for traceID, state := range w.sessionBuffer {
 		toFlush = append(toFlush, state.spans...)
@@ -730,10 +898,58 @@ func (w *WispTrace) flushAllSessions() error {
 	return nil
 }
 
-// Caller holds flushMu from before draining the session buffer.
+// writeSegmentBatch persists one batch. The caller must hold flushMu, taken
+// before the batch was snapshotted from the session buffer.
+//
+// If the batch fails BEFORE its WAL ownership was released, the spans go back to
+// the session buffer. They were already removed from it by the snapshot, and
+// dropping them would (a) leave their WAL records pinned in walPending forever
+// and (b) stop a buffered tombstone from hiding a stale indexed record, so a
+// deleted span would reappear. Restored spans are flushed by the next attempt.
 func (w *WispTrace) writeSegmentBatch(spans []pendingSpan) error {
-	_, err := w.wal.Rotate()
-	if err != nil {
+	released := false
+	err := w.writeSegmentBatchOnce(spans, &released)
+	if err != nil && !released {
+		w.restoreBatch(spans)
+	}
+	return err
+}
+
+// restoreBatch puts a failed batch back at the FRONT of its traces' buffers
+// (older first), so same-key order is preserved against spans buffered since the
+// snapshot. lastSeen is left 0 for a re-created trace so it counts as expired and
+// is retried by the next timed flush.
+func (w *WispTrace) restoreBatch(spans []pendingSpan) {
+	byTrace := make(map[string][]pendingSpan)
+	var order []string
+	for _, ps := range spans {
+		id := ps.span.TraceID
+		if _, ok := byTrace[id]; !ok {
+			order = append(order, id)
+		}
+		byTrace[id] = append(byTrace[id], ps)
+	}
+	w.sessionMu.Lock()
+	defer w.sessionMu.Unlock()
+	for _, id := range order {
+		restored := byTrace[id]
+		state, ok := w.sessionBuffer[id]
+		if !ok {
+			w.sessionBuffer[id] = &traceState{spans: restored}
+		} else {
+			state.spans = append(restored, state.spans...)
+		}
+		w.sessionSpanCount += len(restored)
+	}
+}
+
+func (w *WispTrace) writeSegmentBatchOnce(spans []pendingSpan, released *bool) error {
+	// Seal the active WAL segment so reclamation can later delete it. On a
+	// broken WAL rotation is refused (the active file may end in a partial
+	// record) — but flushing must still go on: the spans in this batch are
+	// already in the WAL, and writing them to a segment and the index is what
+	// makes them queryable. Only reclamation is skipped (releaseWALPending).
+	if _, err := w.wal.Rotate(); err != nil && !errors.Is(err, wal.ErrWALBroken) {
 		return fmt.Errorf("rotate wal: %w", err)
 	}
 
@@ -795,6 +1011,7 @@ func (w *WispTrace) writeSegmentBatch(spans []pendingSpan) error {
 		if err := w.flushRollups(); err != nil {
 			return fmt.Errorf("snapshot rollups: %w", err)
 		}
+		*released = true // releaseWALPending decrements before it can fail
 		return w.releaseWALPending(spans)
 	}
 
@@ -805,8 +1022,18 @@ func (w *WispTrace) writeSegmentBatch(spans []pendingSpan) error {
 
 	result, err := writer.Flush(w.config.SegmentDir, w.nextSegmentID)
 	if err != nil {
+		// Flush removes its own partial file on failure, so the id is unused.
 		return fmt.Errorf("write segment %d: %w", w.nextSegmentID, err)
 	}
+	// The segment file now exists, so its id is consumed — whatever happens
+	// next. Advancing only at the very end of this function meant that a
+	// failure at ANY later step (index batch, manifest, checkpoint, rollup
+	// snapshot, WAL reclamation) returned early and left nextSegmentID pointing
+	// at a file that exists; every later flush then failed with "refusing to
+	// overwrite" until restart. An orphaned file is already handled (startup
+	// reconciliation drops it from the manifest; computeNextSegmentID seeds past
+	// every file on disk).
+	w.nextSegmentID = result.SegmentID + 1
 
 	// Index the segment's live records and remove this batch's tombstones in a
 	// single atomic batch. Committing them separately would open a window in
@@ -851,11 +1078,10 @@ func (w *WispTrace) writeSegmentBatch(spans []pendingSpan) error {
 	// Only now — segment written, index batch committed, manifest updated,
 	// checkpoint saved — are this batch's WAL records redundant. Release them
 	// and reclaim whatever the WAL can provably spare.
+	*released = true // releaseWALPending decrements before it can fail
 	if err := w.releaseWALPending(spans); err != nil {
 		return err
 	}
-
-	w.nextSegmentID++
 
 	// Trigger compaction inline (we already hold flushMu here) rather than
 	// waiting for the separate background ticker: keeping live segment count
@@ -896,6 +1122,17 @@ func (w *WispTrace) writeSegmentBatch(spans []pendingSpan) error {
 //
 // Caller must hold flushMu, so no two batches race to reclaim.
 func (w *WispTrace) releaseWALPending(batch []pendingSpan) error {
+	// Read the active segment BEFORE taking walPendingMu. The WAL calls the
+	// registration hook with its own mutex held and the hook takes walPendingMu,
+	// so taking them in the opposite order here would be a lock-order inversion.
+	//
+	// A value read before the lock can only be stale-low (segment ids only
+	// increase and Reset is never called while the engine runs), which makes the
+	// bound lower and so more conservative, never unsafe: any record written
+	// after this read lands in a segment >= active, which the bound never
+	// reaches, and registration is atomic with the write under the WAL mutex.
+	active := w.wal.CurrentSegment()
+
 	w.walPendingMu.Lock()
 
 	for _, ps := range batch {
@@ -927,7 +1164,6 @@ func (w *WispTrace) releaseWALPending(batch []pendingSpan) error {
 		// Nothing acknowledged is un-flushed, so every sealed segment is fully
 		// covered. active-1 leaves the segment currently being appended to
 		// alone (RemoveSegmentsUpTo would skip it regardless).
-		active := w.wal.CurrentSegment()
 		if active <= 1 {
 			w.walPendingMu.Unlock()
 			return nil
@@ -936,6 +1172,13 @@ func (w *WispTrace) releaseWALPending(batch []pendingSpan) error {
 	}
 	w.walPendingMu.Unlock()
 
+	// A broken WAL's files are preserved for recovery, so reclamation is
+	// skipped, not failed: the batch is already durable in a segment and the
+	// index, and an error here would abort the flush before nextSegmentID
+	// advances. Callers see the condition through WALHealth.
+	if w.wal.Err() != nil {
+		return nil
+	}
 	if err := w.wal.RemoveSegmentsUpTo(bound); err != nil {
 		return fmt.Errorf("reclaim wal segments up to %d: %w", bound, err)
 	}
@@ -1782,6 +2025,17 @@ func (w *WispTrace) LiveSegments() ([]uint64, error) {
 
 func (w *WispTrace) Close() error {
 	var errs []error
+
+	// 0. Stop admitting inserts and wait for every admitted one to reach a
+	// terminal state (acknowledged and processed by the ingest loop, or failed).
+	// The ingest loop is still running, so this cannot deadlock on the queue.
+	// Without it, an insert acknowledged after the final flush would sit in the
+	// ordered queue unprocessed (still safe — it is in the WAL and replays — but
+	// not reflected in the final segment), and one racing wal.Close would fail.
+	w.ingestWgMu.Lock()
+	w.closing = true
+	w.ingestWg.Wait()
+	w.ingestWgMu.Unlock()
 
 	// 1. Signal background loops to stop and wait for them
 	w.cancel()
